@@ -262,7 +262,10 @@ def run_experiment(exp: str, dataset_key: str, seeds, device_arg: str, debug: bo
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp", required=True,
-                        choices=["1_1", "1_2", "1_3", "1_4", "2_1", "2_2", "2_3", "3", "4", "4_2", "4_3"])
+                        choices=["1_1", "1_2", "1_3", "1_4", "2_1", "2_2", "2_3", "3", "4", "4_2", "4_3", "5"])
+    from src.models.ranking_baselines import MODELS
+    parser.add_argument("--models", nargs="+", choices=MODELS, help="exp 5: backbones to train")
+    parser.add_argument("--grid", choices=["low", "wide"], default="low", help="exp 5: alpha interval")
     parser.add_argument("--dataset", required=True, choices=["1k", "27k"])
     parser.add_argument("--seeds", nargs="+", type=int, default=None)
     parser.add_argument("--device", default="auto")
@@ -270,12 +273,16 @@ def main():
     parser.add_argument("--skip-existing", action="store_true",
                         help="skip (experiment, condition, seed) runs whose metrics JSON already exists")
     parser.add_argument("--conditions", nargs="+", default=None,
-                        help="exp 3/4: subset of configured conditions")
+                        help="exp 3/4/5: subset of configured conditions")
     parser.add_argument("--sweep", action="store_true",
                         help="exp 3: run the configured lambda sweep")
     parser.add_argument("--ner-lambda", type=float, default=None,
                         help="exp 3: override the high_only/low_only/dual_split lambda")
     args = parser.parse_args()
+    if args.exp == "5":
+        from src.experiments.baseline_transfer import run_transfer
+        run_transfer(args)
+        return
     if args.exp == "1_4" and not EXP_1_4["enabled"]:
         print("exp 1_4 is disabled in config/exp_1_4_length.py (enabled=False); nothing to do")
         return

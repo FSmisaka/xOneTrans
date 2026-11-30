@@ -56,7 +56,12 @@ class ContinuousSpectralOneTrans(nn.Module):
         self.num_layers = int(model_cfg["num_layers"])
         self.num_ns_token = int(model_cfg["num_ns_token"])
         self.readout_dim = self.token_dim * self.num_ns_token
-        self.base = OneTransDiagnostic(vocab_sizes, model_cfg)
+        if model_cfg.get("backbone", "onetrans") == "onetrans":
+            self.base = OneTransDiagnostic(vocab_sizes, model_cfg)
+        else:
+            from src.models.ranking_baselines import RankingBaseline
+            self.base = RankingBaseline(model_cfg["backbone"], vocab_sizes, model_cfg)
+            self.readout_dim = self.token_dim * self.base.context_tokens
         self.alpha_nodes_all = torch.tensor(spectral_cfg["alpha_nodes"], dtype=torch.float32)
         self.quad_weights_all = torch.tensor(spectral_cfg["quadrature_weights"],
                                              dtype=torch.float32)
@@ -162,32 +167,19 @@ class ContinuousSpectralOneTrans(nn.Module):
         self.basis_metadata = dict(basis.get("metadata", {}))
 
     def freeze_prefix(self) -> None:
+        if isinstance(self.base, OneTransDiagnostic):
+            self.base.residual_gate = None
         for p in self.base.parameters():
             p.requires_grad = False
-        last = self.num_layers - 1
-        trainable_modules = [
-            self.base.backbone.norm1_layers[last], self.base.backbone.norm2_layers[last],
-            self.base.backbone.mha_layers[last], self.base.backbone.ffn_layers[last],
-            self.base.tower,
-        ]
-        for module in trainable_modules:
-            for p in module.parameters():
-                p.requires_grad = True
-        self.base.residual_gate = None
+        for module in self.base.spectral_trainable_modules():
+            module.requires_grad_(True)
 
     def train(self, mode: bool = True):
         super().train(mode)
         if mode:
-            self.base.item_embedding.eval()
-            self.base.action_embedding.eval()
-            self.base.field_embeddings.eval()
-            self.base.item_token_proj.eval()
-            self.base.unified_tokenizer.eval()
-            for i in range(self.num_layers - 1):
-                self.base.backbone.norm1_layers[i].eval()
-                self.base.backbone.norm2_layers[i].eval()
-                self.base.backbone.mha_layers[i].eval()
-                self.base.backbone.ffn_layers[i].eval()
+            self.base.eval()
+            for module in self.base.spectral_trainable_modules():
+                module.train()
         return self
 
     def param_groups(self, dense_lr: float, sparse_lr: float):

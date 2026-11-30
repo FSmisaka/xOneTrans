@@ -383,6 +383,10 @@ class OneTransDiagnostic(nn.Module):
                 fixed_alpha=gate_cfg.get("fixed_gate_alpha", 0.5),
             )
 
+    def spectral_trainable_modules(self):
+        return (self.backbone.norm1_layers[-1], self.backbone.norm2_layers[-1],
+                self.backbone.mha_layers[-1], self.backbone.ffn_layers[-1], self.tower)
+
     def param_groups(self, dense_lr: float, sparse_lr: float):
         sparse_ids = {id(p) for emb in [self.item_embedding, self.action_embedding, *self.field_embeddings.values()]
                       for p in emb.parameters()}

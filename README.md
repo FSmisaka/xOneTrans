@@ -79,3 +79,39 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 --master_port=29504 -m 
 - 实验 4.3 每次运行：`results/runs/exp_4_3/<condition>/seed_<seed>/`（文件结构同实验 4）
 - 实验 4.3 多 seed 汇总：`results/metrics/exp_4_3/{summary.json,summary.csv,paired_deltas.csv}` 与 `results/metrics/summary_exp_4_3.json`
 - 数据侧元数据（字段顺序、质量置换映射、字段重要性、UniRank 参考）：`data/metadata/`（属于实验数据定义，随数据而非模型输出）
+
+## 实验 5 · 谱融合在四个 ranking baseline 上的迁移
+
+在已预处理的 KuaiRand-1K 上运行以下命令。默认依次训练 HyFormer、MixFormer、EST、TokenFormer，每个模型使用 2026、2027、2028 三个种子。入口使用单进程单设备；多卡可用 `--models` 将不同模型分配到不同设备。
+
+```bash
+bash scripts/51_run_exp_5.sh --device cuda --skip-existing
+```
+
+每个模型先端到端训练，以验证集 AUC 选择 checkpoint，保存原始 baseline 的验证和测试指标。随后只用训练集有效历史 token 拟合该模型的谱基。各条件从同一模型、同一种子的 checkpoint 出发，冻结前缀，按相同训练预算更新末层和 CTR tower。数据切分、可用字段、点击标签、4 层深度和 64 维 token 沿用本项目配置。
+
+| Backbone | 谱变换的位置 | 末层如何利用变换结果 |
+| --- | --- | --- |
+| HyFormer | 末层序列自注意力编码之前 | Global queries 读取编码后的历史，再与字段 token 做 query boosting。对 global tokens 取均值预测。 |
+| MixFormer | 末层 cross-attention 内的序列 FFN 之前 | 字段 query 读取变换后的历史 K/V，经 output fusion 后取均值预测。 |
+| EST | 末层 lightweight cross-attention 之前 | 历史同时进入字段交叉注意力和共享 FFN。读出拼接字段表示和有效历史的均值。 |
+| TokenFormer | 最后一个滑窗注意力层之前，仅取两个分隔符之间的行为表示 | 将历史放回原位，由 target token 预测。每个样本的 SEP2 和 target 紧接有效历史，滑窗可读到最近行为。 |
+
+模型交互层参考本项目已锁定的 [UniRank 源码](https://github.com/salmon1802/UniRank/tree/90bb99a60724e975ec565836266fd86dcad0039d/model_zoo)。输入适配本项目的历史 item/action 和当前样本字段，注意力排除历史 padding。EST 采用 UniRank 面向结构化特征的版本，省略依赖多模态特征的 Content Sparse Attention。TokenFormer 默认使用两层全因果注意力和窗口为 32、16 的两层滑窗注意力。
+
+默认运行三个条件：
+
+- `baseline_frozen_prefix` 用 α=1 做恒等变换，是检验谱融合增益的配对对照。
+- `global_learned_expert_mix` 在 7 个 α 节点上分别执行同一个末层与预测塔，学习全局权重并融合点击概率，节点辅助损失权重为 0.1。
+- `continuous_representation_mix` 用样本上下文计算 32 个 Gauss–Legendre 节点的权重，在谱基中融合表示，每个样本执行一次末层与预测塔。
+
+默认 `--grid low` 对应 exp4_2 / exp4_3 的 α ∈ [0.125, 1]；`--grid wide` 使用 exp4 的 [0.5, 4]，连续积分也覆盖所选区间。两组共用原始 baseline checkpoint，分别汇总。可通过 `--conditions` 选择相应网格的固定 α、均匀或上下文专家融合、无辅助损失的专家条件、离散表示融合等。例如：
+
+```bash
+bash scripts/51_run_exp_5.sh --device cuda --models est --seeds 2026 --debug
+bash scripts/51_run_exp_5.sh --device cuda --models hyformer mixformer --grid wide \
+  --conditions baseline_frozen_prefix fixed_alpha_0.5 uniform_expert_mix \
+  global_learned_expert_mix_noaux contextual_learned_expert_mix contextual_representation_mix
+```
+
+原始 baseline 指标位于 `results/runs/exp_5_1k_<model>/baseline/seed_<seed>/metrics.json`。查看 `results/metrics/exp_5_1k_<model>_<grid>/paired_deltas.csv` 中 `scope=test` 的 `primary.auc` 与 `primary.logloss` 行；差值按同一种子计算，AUC 为正、logloss 为负分别表示改善。`per_seed` 列保留每个种子的差值。`--debug` 使用独立目录。模型边界与梯度检查可用 `python -m tests.test_baseline_transfer` 运行。

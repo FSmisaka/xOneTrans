@@ -50,7 +50,10 @@ EXP4_ALPHAS = [float(a) for a in EXP_4["spectral"]["alpha_nodes"]]
 
 
 def _canonical_alphas(values) -> List[float]:
-    return [min(EXP4_ALPHAS, key=lambda x: abs(x - float(v))) for v in values]
+    # Recover the configured decimal spelling of float32 discrete nodes.
+    # Continuous quadrature nodes must retain their own abscissas.
+    configured = {float(np.float32(alpha)): alpha for alpha in EXP4_ALPHAS}
+    return [configured.get(float(v), float(v)) for v in values]
 
 
 def _jsonable(obj):
@@ -559,9 +562,13 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
     accum_steps = max(1, accum_steps_for(MODEL_CFG["max_history_len"],
                                          MODEL_CFG["batch_size"], device)
                       * accum_multiplier)
+    if "max_micro_batch" in EXP_4["training"]:
+        batch_per_step = EXP_4["training"]["max_micro_batch"] * world_size
+        accum_steps = max(accum_steps, math.ceil(MODEL_CFG["batch_size"] / batch_per_step))
     micro_batch = max(1, MODEL_CFG["batch_size"] // (accum_steps * world_size))
     eval_bs = max(256, MODEL_CFG["eval_batch_size"] * MODEL_CFG["max_history_len"]
                   // max_len)
+    eval_bs = min(eval_bs, EXP_4["evaluation"].get("max_batch_size", eval_bs))
     train_sampler = (torch.utils.data.DistributedSampler(datasets["train"], shuffle=True,
                                                          seed=seed) if ddp else None)
     shuffle_generator = None
@@ -839,6 +846,8 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
     if logger:
         logger.info("samples: " + ", ".join(f"{s}={len(d)}" for s, d in datasets.items()))
     model_cfg = {**MODEL_CFG, "use_residual_gate": False}
+    if "backbone" in EXP_4["model"]:
+        model_cfg["backbone"] = EXP_4["model"]["backbone"]
     model = ContinuousSpectralOneTrans(
         data.vocab_sizes(), model_cfg, spec, EXP_4["spectral"],
         gate_hidden_dim=EXP_4["model"]["gate_hidden_dim"],
