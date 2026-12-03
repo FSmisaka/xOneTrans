@@ -123,7 +123,7 @@ def build_spectral_transform(sigma: torch.Tensor, v: torch.Tensor, alpha: float,
         raise ValueError("sigma and v dimensions do not match")
     if not torch.isfinite(sigma).all() or not torch.isfinite(v).all():
         raise ValueError("spectral basis contains NaN or Inf")
-    dtype = torch.float64 if sigma.dtype == torch.float64 else sigma.float()
+    dtype = torch.float64 if sigma.dtype == torch.float64 else torch.float32
     sigma = sigma.to(dtype)
     v = v.to(dtype)
     token_dim = int(token_dim if token_dim is not None else sigma.numel())

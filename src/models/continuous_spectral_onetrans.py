@@ -1,10 +1,11 @@
 """Shared-OneTrans continuous spectral mixture (SPEC4).
 
-One frozen prefix + one shared last OneTrans block + one shared CTR tower.
+One frozen prefix, one shared last block and one shared CTR tower.
 For each alpha node only the S-stream entering the last block is transformed by
 a fixed train-reference spectral transform. Expert modes run the shared final
 block once per alpha; the representation mode fuses transformed S streams and
-runs the final block once.
+runs the final block once. Learned-alpha modes generate one exponent and
+evaluate its transform directly.
 """
 
 import math
@@ -19,8 +20,14 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from src.models.conditional_spectral_transform import ConditionalSpectralTransform
 from src.models.onetrans_diagnostic import MLPBlock, OneTransDiagnostic
 from src.models.spectral_transform import apply_spectral_transform
+
+LEARNED_ALPHA_MODES = {
+    "global_learned_alpha": "global",
+    "contextual_learned_alpha": "contextual",
+}
 
 
 def logit_from_prob(prob: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
@@ -79,6 +86,13 @@ class ContinuousSpectralOneTrans(nn.Module):
         self.continuous_cfg = spectral_cfg.get("continuous")
         self.basis_metadata: Dict = {}
         self.baseline_checkpoint: Optional[str] = None
+        self.learned_transform = None
+        context_dim = self.token_dim + self.readout_dim
+        if self.kind in LEARNED_ALPHA_MODES:
+            self.learned_transform = ConditionalSpectralTransform(
+                self.token_dim, context_dim, LEARNED_ALPHA_MODES[self.kind],
+                spectral_cfg["learned_alpha"]["max_abs_log_alpha"],
+                self.gate_hidden_dim, model_cfg["dnn_activations"], self.gate_dropout)
 
         if self.fusion == "global":
             if self.kind != "expert_mix":
@@ -88,7 +102,6 @@ class ContinuousSpectralOneTrans(nn.Module):
                                         output_dim=1, dropout_rates=self.gate_dropout)
             _zero_init_last(self.global_gate)
         if self.fusion == "contextual":
-            context_dim = self.token_dim + self.readout_dim
             self.context_gate = MLPBlock(context_dim + 2, [self.gate_hidden_dim],
                                          hidden_activations=model_cfg["dnn_activations"],
                                          output_dim=1, dropout_rates=self.gate_dropout)
@@ -122,6 +135,10 @@ class ContinuousSpectralOneTrans(nn.Module):
 
     def set_spectral_basis(self, basis: Dict, transforms: List[Dict],
                            alpha_nodes: List[float], quad_weights: List[float]) -> None:
+        if self.learned_transform is not None:
+            self.learned_transform.set_basis(basis)
+            self.basis_metadata = dict(basis.get("metadata", {}))
+            return
         self.mu_ref = basis["mu_ref"].float().to(self.mu_ref.device)
         if self.kind == "continuous_representation_mix":
             sigma = basis["sigma"].float().to(self.mu_ref.device)
@@ -227,10 +244,29 @@ class ContinuousSpectralOneTrans(nn.Module):
                                      layer_idx=self.num_layers - 1)
 
     def forward(self, batch: Dict[str, torch.Tensor], field_mask: Optional[torch.Tensor] = None,
-                return_states: bool = False):
+                return_states: bool = False, log_alpha_override: Optional[torch.Tensor] = None):
         with torch.no_grad():
             s_pre, ns_pre, mask = self.base.encode_prefix(batch, field_mask)
         batch_size = s_pre.shape[0]
+
+        if self.learned_transform is not None:
+            if log_alpha_override is None:
+                context = (self._context(s_pre, ns_pre, mask)
+                           if self.kind == "contextual_learned_alpha" else s_pre)
+                log_alpha = self.learned_transform.predict_log_alpha(context)
+            else:
+                log_alpha = log_alpha_override.to(device=s_pre.device, dtype=torch.float32)
+            s_adapted = self.learned_transform(s_pre, mask, log_alpha)
+            final = self._final(s_adapted, ns_pre, mask)
+            out = {"logit": final["logit"], "pred": final["pred"],
+                   "log_alpha": log_alpha, "learned_alpha": log_alpha.exp(),
+                   "alpha_nodes": self.active_alphas,
+                   "hist_mask": mask, "final_mask": final["hist_mask"]}
+            if return_states:
+                out.update(s_pre=s_pre, s_adapted=s_adapted, s_final_adapted=final["s_final"])
+            return out
+        if log_alpha_override is not None:
+            raise ValueError("log_alpha_override requires a learned-alpha condition")
 
         if self.kind == "continuous_representation_mix":
             context = self._context(s_pre, ns_pre, mask)

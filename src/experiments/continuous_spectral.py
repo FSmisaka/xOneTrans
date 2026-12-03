@@ -47,6 +47,7 @@ from src.utils.seed import set_seed
 
 EXP_ID = EXP_4["experiment"]
 EXP4_ALPHAS = [float(a) for a in EXP_4["spectral"]["alpha_nodes"]]
+REPRESENTATION_NER_KEYS = ("representation_mix", "adapted_representation")
 
 
 def _canonical_alphas(values) -> List[float]:
@@ -177,32 +178,42 @@ def _metric_dict(y_true: np.ndarray, y_pred: np.ndarray) -> Dict:
 
 
 @torch.no_grad()
-def evaluate_model(model, loader, device, compute_nodes: bool = True) -> Dict:
+def evaluate_model(model, loader, device, compute_nodes: bool = True,
+                   log_alpha_override: Optional[torch.Tensor] = None) -> Dict:
     core = model.module if hasattr(model, "module") else model
     core.eval()
     y_true, primary, weights = [], [], []
-    node_logits, node_probs = [], []
+    node_logits, node_probs, log_alphas = [], [], []
     alpha_nodes = None
     t0 = time.time()
     n_samples = 0
     for batch in loader:
         batch = {k: v.to(device) for k, v in batch.items()}
-        out = core(batch)
+        n_batch = int(batch["label"].numel())
+        if log_alpha_override is None:
+            out = core(batch)
+        else:
+            out = core(batch, log_alpha_override=log_alpha_override[n_samples:n_samples + n_batch])
         y_true.append(batch["label"].cpu().numpy())
         primary.append(out["pred"].float().cpu().numpy())
-        weights.append(out["weights"].float().cpu().numpy())
+        if "weights" in out:
+            weights.append(out["weights"].float().cpu().numpy())
+        if "log_alpha" in out:
+            log_alphas.append(out["log_alpha"].float().cpu())
         if alpha_nodes is None:
             alpha_nodes = _canonical_alphas(out["alpha_nodes"].detach().cpu().tolist())
         if compute_nodes and "logits_by_alpha" in out:
             logits = out["logits_by_alpha"].float()
             node_logits.append(logits.cpu().numpy())
             node_probs.append(torch.sigmoid(logits).cpu().numpy())
-        n_samples += int(batch["label"].numel())
+        n_samples += n_batch
     y = np.concatenate(y_true)
     pred = np.concatenate(primary)
     result = {"y_true": y, "primary": pred, "primary_metrics": _metric_dict(y, pred),
-              "weights": np.concatenate(weights), "alpha_nodes": alpha_nodes,
+              "weights": np.concatenate(weights) if weights else None, "alpha_nodes": alpha_nodes,
               "elapsed": time.time() - t0, "n": n_samples, "kind": getattr(core, "kind", None)}
+    if log_alphas:
+        result["log_alpha"] = torch.cat(log_alphas)
     if node_logits:
         logits = np.concatenate(node_logits)
         probs = np.concatenate(node_probs)
@@ -370,8 +381,8 @@ def collect_ner_tokens(model, dataset, diag, batch_size: int, device) -> Dict:
     chunks_pre = []
     chunks_alpha = None
     chunks_final = None
-    chunks_mix = []
-    chunks_mix_final = []
+    chunks_representation = []
+    chunks_final_representation = []
     alpha_nodes = None
     consumed = 0
     for batch in loader:
@@ -404,16 +415,15 @@ def collect_ner_tokens(model, dataset, diag, batch_size: int, device) -> Dict:
                         -1, state_final.shape[-1])[ranks_l * state_final.shape[1] + poss_l]
                     if flat_final.shape[0]:
                         chunks_final[k].append(flat_final.cpu())
-        if "s_mix" in out:
-            s_mix = out["s_mix"].float()
-            flat_mix = s_mix.reshape(-1, s_mix.shape[-1])[ranks_l * s_mix.shape[1] + poss_l]
-            if flat_mix.shape[0]:
-                chunks_mix.append(flat_mix.cpu())
-            s_mix_final = out["s_final_mix"].float()
-            flat_mix_final = s_mix_final.reshape(
-                -1, s_mix_final.shape[-1])[ranks_l * s_mix_final.shape[1] + poss_l]
-            if flat_mix_final.shape[0]:
-                chunks_mix_final.append(flat_mix_final.cpu())
+        representation = out.get("s_adapted", out.get("s_mix"))
+        if representation is not None:
+            final_representation = out.get("s_final_adapted", out.get("s_final_mix"))
+            for state, chunks in ((representation, chunks_representation),
+                                  (final_representation, chunks_final_representation)):
+                state = state.float()
+                flat = state.reshape(-1, state.shape[-1])[ranks_l * state.shape[1] + poss_l]
+                if flat.shape[0]:
+                    chunks.append(flat.cpu())
         consumed += b
     token_dim = core.token_dim
     pre_tokens = torch.cat(chunks_pre, 0) if chunks_pre else torch.zeros(0, token_dim)
@@ -421,11 +431,11 @@ def collect_ner_tokens(model, dataset, diag, batch_size: int, device) -> Dict:
                     for ch in (chunks_alpha or [])]
     final_tokens = [torch.cat(ch, 0) if ch else torch.zeros(0, token_dim)
                     for ch in (chunks_final or [])]
-    mix_tokens = torch.cat(chunks_mix, 0) if chunks_mix else None
-    mix_final_tokens = torch.cat(chunks_mix_final, 0) if chunks_mix_final else None
     return {"alpha_nodes": alpha_nodes, "s_pre": pre_tokens,
             "s_alpha": alpha_tokens, "s_final": final_tokens,
-            "s_mix": mix_tokens, "s_mix_final": mix_final_tokens}
+            "representation": torch.cat(chunks_representation, 0) if chunks_representation else None,
+            "final_representation": (torch.cat(chunks_final_representation, 0)
+                                     if chunks_final_representation else None)}
 
 
 def _ner(tokens: Optional[torch.Tensor]):
@@ -458,11 +468,13 @@ def compute_ner_metrics(model, datasets, device, max_len: int, debug: bool) -> D
         },
         "representation_mix": None,
     }
-    if valid["s_mix"] is not None:
-        result["representation_mix"] = {
-            "valid_pre": _ner(valid["s_mix"]), "valid_post": _ner(valid["s_mix_final"]),
-            "test_pre": _ner(test["s_mix"]), "test_post": _ner(test["s_mix_final"]),
-        }
+    if valid["representation"] is not None or test["representation"] is not None:
+        core = model.module if hasattr(model, "module") else model
+        key = "adapted_representation" if core.learned_transform is not None else "representation_mix"
+        result[key] = {"valid_pre": _ner(valid["representation"]),
+                       "valid_post": _ner(valid["final_representation"]),
+                       "test_pre": _ner(test["representation"]),
+                       "test_post": _ner(test["final_representation"])}
     return result
 
 
@@ -472,6 +484,26 @@ def _quantiles(values: np.ndarray):
                 "p90": float("nan")}
     return {"mean": float(values.mean()), "p10": float(np.percentile(values, 10)),
             "p50": float(np.percentile(values, 50)), "p90": float(np.percentile(values, 90))}
+
+
+def _learned_alpha_stats(model, result, loader, device, shuffle_seed=None):
+    log_alpha = result["log_alpha"]
+    alpha = log_alpha.exp().numpy()
+    stats = {**_quantiles(alpha), "std": float(alpha.std()),
+             "min": float(alpha.min()), "max": float(alpha.max()), "n": len(alpha)}
+    if shuffle_seed is not None:
+        generator = torch.Generator().manual_seed(shuffle_seed)
+        shuffled = log_alpha[torch.randperm(len(log_alpha), generator=generator)]
+        shuffled_metrics = evaluate_model(
+            model, loader, device, compute_nodes=False,
+            log_alpha_override=shuffled)["primary_metrics"]
+        stats["shuffle"] = {
+            "seed": shuffle_seed,
+            "metrics": shuffled_metrics,
+            "delta": {key: result["primary_metrics"][key] - shuffled_metrics[key]
+                      for key in ("auc", "logloss")},
+        }
+    return stats
 
 
 def compute_weight_stats(weights: np.ndarray, alpha_nodes: List[float],
@@ -720,31 +752,30 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
                            compute_nodes=EXP_4["evaluation"]["compute_node_metrics"])
     test = evaluate_model(model, test_loader, device,
                           compute_nodes=EXP_4["evaluation"]["compute_node_metrics"])
+    alpha_stats = None
+    if "log_alpha" in valid:
+        shuffle_seed = seed if kind == "contextual_learned_alpha" else None
+        alpha_stats = {
+            "valid": _learned_alpha_stats(model, valid, valid_loader, device, shuffle_seed),
+            "test": _learned_alpha_stats(model, test, test_loader, device, shuffle_seed),
+        }
     return {"valid": valid, "test": test, "train_seconds": train_seconds,
             "epochs_run": epochs_run, "best_epoch": best_epoch,
             "best_valid_auc": best_auc, "micro_batch": micro_batch,
-            "accum_steps": accum_steps}
+            "accum_steps": accum_steps, "alpha_stats": alpha_stats}
 
 
 def _split_ner_payload(ner: Dict, split: str) -> Dict:
-    rm = ner.get("representation_mix")
-    representation = None
-    if rm:
-        representation = {"pre": rm.get(f"{split}_pre"), "post": rm.get(f"{split}_post")}
-    return {"alpha_nodes": ner["alpha_nodes"], "s_pre": ner["s_pre"][split],
-            "pre_final": ner["pre_final"][split], "post_final": ner["post_final"][split],
-            "representation_mix": representation}
+    payload = {"alpha_nodes": ner["alpha_nodes"], "s_pre": ner["s_pre"][split],
+               "pre_final": ner["pre_final"][split], "post_final": ner["post_final"][split]}
+    for key in REPRESENTATION_NER_KEYS:
+        if key in ner:
+            stats = ner[key]
+            payload[key] = {name: stats[f"{split}_{name}"] for name in ("pre", "post")} if stats else None
+    return payload
 
 
 def _combine_split_payloads(valid_payload: Dict, test_payload: Dict) -> Dict:
-    valid_ner = valid_payload["ner"]
-    test_ner = test_payload["ner"]
-    rm = {"valid_pre": (valid_ner.get("representation_mix") or {}).get("pre"),
-          "valid_post": (valid_ner.get("representation_mix") or {}).get("post"),
-          "test_pre": (test_ner.get("representation_mix") or {}).get("pre"),
-          "test_post": (test_ner.get("representation_mix") or {}).get("post")}
-    if all(v is None for v in rm.values()):
-        rm = None
     valid = valid_payload
     test = test_payload
     per_seed = {
@@ -765,7 +796,7 @@ def _combine_split_payloads(valid_payload: Dict, test_payload: Dict) -> Dict:
                               "test": test["ner"]["pre_final"]},
                 "post_final": {"valid": valid["ner"]["post_final"],
                                "test": test["ner"]["post_final"]},
-                "representation_mix": rm},
+                "representation_mix": None},
         "weight_stats": {"valid": valid.get("weight_stats"), "test": test.get("weight_stats")},
         "reference_ner": valid.get("reference_ner"),
         "calibration_ner": valid.get("calibration_ner"),
@@ -776,6 +807,13 @@ def _combine_split_payloads(valid_payload: Dict, test_payload: Dict) -> Dict:
         "checkpoint": valid.get("checkpoint"),
         "run_signature": valid.get("run_signature"),
     }
+    for key in REPRESENTATION_NER_KEYS:
+        if valid["ner"].get(key) or test["ner"].get(key):
+            per_seed["ner"][key] = {f"{split}_{name}": (payload["ner"].get(key) or {}).get(name)
+                                    for split, payload in (("valid", valid), ("test", test))
+                                    for name in ("pre", "post")}
+    if "alpha_stats" in valid:
+        per_seed["alpha_stats"] = {"valid": valid["alpha_stats"], "test": test["alpha_stats"]}
     return per_seed
 
 
@@ -972,8 +1010,13 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
                      "best_valid_auc": train_info["best_valid_auc"]},
         "checkpoint": str(ckpt_path), "run_signature": signature,
     }
+    alpha_stats = train_info["alpha_stats"]
+    if alpha_stats:
+        valid_payload["alpha_stats"] = alpha_stats["valid"]
+        test_payload["alpha_stats"] = alpha_stats["test"]
+        per_seed["alpha_stats"] = alpha_stats
+        _write_json(run_dir / "alpha_stats.json", alpha_stats)
     _write_json(run_dir / "metrics_valid.json", valid_payload)
-    _write_json(run_dir / "metrics_test.json", test_payload)
     _write_json(run_dir / "model_summary.json", model_summary)
     _write_json(run_dir / "alpha_weight_stats.json", {"valid": weight_valid, "test": weight_test})
     with open(run_dir / "alpha_node_metrics.csv", "w", newline="") as f:
@@ -986,6 +1029,7 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
                                  "logloss": row["logloss"], "n": row["n"]})
     _write_json(run_dir / "metrics_combined.json", per_seed)
     _write_json(PATHS["metrics_root"] / EXP_ID / f"{condition}__{seed}.json", per_seed)
+    _write_json(run_dir / "metrics_test.json", test_payload)
     logger.info(f"test_primary={test['primary_metrics']} "
                 f"valid_primary={valid['primary_metrics']}")
     logger.info(f"ner_s_pre={ner['s_pre']} pre_final_valid={ner['pre_final']['valid']}")
@@ -1067,17 +1111,16 @@ def _aggregate_ner(rs: List[Dict]) -> Dict:
                    for i in range(pre_len)] for split in ("valid", "test")}
     post = {split: [_mean_std([r["ner"]["post_final"][split][i] for r in rs])
                     for i in range(post_len)] for split in ("valid", "test")}
-    mix = {}
-    if any(r["ner"].get("representation_mix") for r in rs):
-        for key in ("valid_pre", "valid_post", "test_pre", "test_post"):
-            mix[key] = _mean_std([(r["ner"].get("representation_mix") or {}).get(key)
-                                  for r in rs])
-    return {"alpha_nodes": active, "spectral_alpha_nodes": global_nodes,
-            "reference_ner": ref, "calibration_ner": cal,
-            "s_pre": {split: _mean_std([r["ner"]["s_pre"][split] for r in rs])
-                      for split in ("valid", "test")},
-            "pre_final": pre, "post_final": post,
-            "representation_mix": mix if mix else None}
+    result = {"alpha_nodes": active, "spectral_alpha_nodes": global_nodes,
+              "reference_ner": ref, "calibration_ner": cal,
+              "s_pre": {split: _mean_std([r["ner"]["s_pre"][split] for r in rs])
+                        for split in ("valid", "test")},
+              "pre_final": pre, "post_final": post, "representation_mix": None}
+    for name in REPRESENTATION_NER_KEYS:
+        if any(r["ner"].get(name) for r in rs):
+            result[name] = {key: _mean_std([(r["ner"].get(name) or {}).get(key) for r in rs])
+                            for key in ("valid_pre", "valid_post", "test_pre", "test_post")}
+    return result
 
 
 def _aggregate_condition(rs: List[Dict]) -> Dict:
@@ -1107,6 +1150,12 @@ def _aggregate_condition(rs: List[Dict]) -> Dict:
         entry["weighted_logit"][split] = {
             m: _mean_std([(r.get("weighted_logit", {}).get(split) or {}).get(m) for r in rs])
             for m in ("auc", "logloss")}
+    if first.get("alpha_stats"):
+        entry["alpha_stats"] = {
+            split: {key: _mean_std([r["alpha_stats"][split][key] for r in rs])
+                    for key in ("mean", "std", "min", "max", "p10", "p50", "p90")}
+            for split in ("valid", "test")
+        }
     for key in ("n_params_total", "n_params_trainable", "n_params_frozen",
                 "train_seconds", "peak_memory_mb"):
         entry[key] = _mean_std([r.get("model_summary", {}).get(key) for r in rs])
@@ -1124,7 +1173,7 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
         deltas, a_vals, b_vals, used = [], [], [], []
         for seed in seeds:
             ra = by_key.get((comparison, seed))
-            rb = by_key.get((baseline, seed))
+            rb = ra if baseline == "shuffled_alpha" else by_key.get((baseline, seed))
             if ra is None or rb is None:
                 continue
             a, b = getter_a(ra), getter_b(rb)
@@ -1147,12 +1196,10 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
             "per_seed": {str(s): float(d) for s, d in zip(used, deltas)},
         })
 
-    if "baseline_frozen_prefix" not in conditions:
-        return comparisons
     baseline = "baseline_frozen_prefix"
     baseline_runs = [r for r in runs if r["condition"] == baseline]
     base_seeds = [int(r["seed"]) for r in baseline_runs]
-    base_alpha_key = str(baseline_runs[0].get("alpha", 1.0))
+    base_alpha_key = str(baseline_runs[0].get("alpha", 1.0)) if baseline_runs else "1.0"
     for cond in conditions:
         if cond == baseline:
             continue
@@ -1191,18 +1238,17 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
                     add(cond, baseline, scope, f"ner.post_final.{alpha}",
                         lambda r, i=alpha_idx, s=key: r["ner"]["post_final"][s][i],
                         lambda r, s=key: r["ner"]["post_final"][s][0], seeds)
-            if cond_runs[0]["ner"].get("representation_mix"):
-                for split in ("valid", "test"):
-                    add(cond, baseline, split, "ner.representation_mix.pre",
-                        lambda r, s=split: (r["ner"].get("representation_mix") or {}).get(f"{s}_pre"),
-                        lambda r, s=split: r["ner"]["pre_final"][s][0], seeds)
-                    add(cond, baseline, split, "ner.representation_mix.post",
-                        lambda r, s=split: (r["ner"].get("representation_mix") or {}).get(f"{s}_post"),
-                        lambda r, s=split: r["ner"]["post_final"][s][0], seeds)
+            for name in REPRESENTATION_NER_KEYS:
+                if cond_runs[0]["ner"].get(name):
+                    for stage in ("pre", "post"):
+                        add(cond, baseline, split, f"ner.{name}.{stage}",
+                            lambda r, s=split, k=name, t=stage: (r["ner"].get(k) or {}).get(f"{s}_{t}"),
+                            lambda r, s=split, t=stage: r["ner"][f"{t}_final"][s][0], seeds)
     # contextual-vs-baseline-fusion comparisons
     contexts = [("contextual_learned_expert_mix", "uniform_expert_mix"),
                 ("contextual_learned_expert_mix", "global_learned_expert_mix"),
-                ("contextual_learned_expert_mix", "contextual_representation_mix")]
+                ("contextual_learned_expert_mix", "contextual_representation_mix"),
+                ("contextual_learned_alpha", "global_learned_alpha")]
     for comparison, baseline_name in contexts:
         comp_seeds = [int(r["seed"]) for r in runs if r["condition"] == comparison]
         base_fusion_seeds = [int(r["seed"]) for r in runs if r["condition"] == baseline_name]
@@ -1212,6 +1258,15 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
                 add(comparison, baseline_name, split, f"primary.{metric}",
                     lambda r, s=split, m=metric: r[f"{s}_primary"][m],
                     lambda r, s=split, m=metric: r[f"{s}_primary"][m], seeds)
+    contextual_seeds = sorted(int(r["seed"]) for r in runs
+                              if r["condition"] == "contextual_learned_alpha"
+                              and r.get("alpha_stats"))
+    for split in ("valid", "test"):
+        for metric in ("auc", "logloss"):
+            add("contextual_learned_alpha", "shuffled_alpha", split, f"primary.{metric}",
+                lambda r, s=split, m=metric: r[f"{s}_primary"][m],
+                lambda r, s=split, m=metric: r["alpha_stats"][s]["shuffle"]["metrics"][m],
+                contextual_seeds)
     return comparisons
 
 
@@ -1279,15 +1334,16 @@ def summarize_exp_4() -> Optional[Dict]:
                              "metric": "weight.expected_alpha.mean",
                              "mean": stats["expected_alpha_mean"], "std": float("nan"),
                              "n_seeds": entry["n_seeds"]})
-            rm = entry["ner"].get("representation_mix")
-            if rm:
-                for key in (f"{split}_pre", f"{split}_post"):
-                    stats = rm.get(key)
-                    if stats:
+            for name in REPRESENTATION_NER_KEYS:
+                stats = entry["ner"].get(name)
+                if stats:
+                    for stage in ("pre", "post"):
                         rows.append({"condition": cond, "scope": split, "alpha": "",
-                                     "metric": f"ner.representation_mix.{key.split('_')[-1]}",
-                                     "mean": stats["mean"], "std": stats["std"],
-                                     "n_seeds": entry["n_seeds"]})
+                                     "metric": f"ner.{name}.{stage}",
+                                     **stats[f"{split}_{stage}"], "n_seeds": entry["n_seeds"]})
+            for name, stats in entry.get("alpha_stats", {}).get(split, {}).items():
+                rows.append({"condition": cond, "scope": split, "alpha": "",
+                             "metric": f"alpha.{name}", **stats, "n_seeds": entry["n_seeds"]})
         for alpha, stats in zip(entry["ner"]["spectral_alpha_nodes"], entry["ner"]["reference_ner"]):
             rows.append({"condition": cond, "scope": "reference", "alpha": alpha,
                          "metric": "ner.reference", "mean": stats["mean"],

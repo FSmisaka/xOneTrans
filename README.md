@@ -115,3 +115,27 @@ bash scripts/51_run_exp_5.sh --device cuda --models hyformer mixformer --grid wi
 ```
 
 原始 baseline 指标位于 `results/runs/exp_5_1k_<model>/baseline/seed_<seed>/metrics.json`。查看 `results/metrics/exp_5_1k_<model>_<grid>/paired_deltas.csv` 中 `scope=test` 的 `primary.auc` 与 `primary.logloss` 行；差值按同一种子计算，AUC 为正、logloss 为负分别表示改善。`per_seed` 列保留每个种子的差值。`--debug` 使用独立目录。模型边界与梯度检查可用 `python -m tests.test_baseline_transfer` 运行。
+
+## 实验 5.2 · 可微的条件谱变换
+
+默认在预处理后的 KuaiRand-1K 上依次运行 OneTrans、HyFormer、MixFormer、EST、TokenFormer，种子为 2026、2027、2028。
+
+```bash
+bash scripts/52_run_exp_5_2.sh --device cuda --skip-existing
+```
+
+可以按模型分开运行。例如，先在 Mac 上用 MixFormer 和一个种子检查流程。
+
+```bash
+bash scripts/52_run_exp_5_2.sh --device mps --models mixformer --seeds 2026 --debug
+```
+
+各条件从同一 backbone、同一种子的预训练 checkpoint 出发。配置与数据签名匹配时复用实验 5 的对应 checkpoint，其他情况在实验 5.2 下预训练。谱基只用训练集的有效历史 token 拟合。微调时冻结前缀，用点击损失更新末层、预测塔和可学习的 α 参数。三个条件使用相同的末层和预测塔训练预算：
+
+- `baseline_frozen_prefix` 固定 α=1，历史表示经过恒等变换。
+- `global_learned_alpha` 为每个独立训练的模型学习一个 α。
+- `contextual_learned_alpha` 根据每条曝光在前缀处的表示预测一个 α。推理只执行该 α 对应的谱变换和一次末层。
+
+两个可学习条件都从 α=1 初始化。默认 α 的范围约为 0.125 到 8，参数在对数尺度上对称。使用 `--conditions` 可选择上述条件。入口按单进程单设备运行，`--models` 可用来把不同模型分配给不同设备。
+
+每个模型的 `results/metrics/exp_5_2_1k_<model>/paired_deltas.csv` 记录同种子配对的 AUC 和 logloss 差值。表中还比较由上下文预测的 α、全局学习的 α，以及打乱样本间 α 后的预测。打乱时保留同一切分内的 α 分布，差值按原预测减打乱后的预测计算。每个可学习条件的 `alpha_stats.json` 记录验证集和测试集上的 α 分布。`--debug` 使用独立目录。

@@ -1,53 +1,66 @@
-"""Train a KuaiRand baseline, then run paired spectral interventions (Exp5)."""
+"""Train a KuaiRand baseline, then run paired spectral interventions."""
 
+import copy
 import fcntl
 import json
-from contextlib import contextmanager
-import copy
 import math
 import os
+from contextlib import contextmanager
 
 import torch
 from torch.utils.data import DataLoader
 
 from config.exp_4_3_continuous_representation import CONFIG as LOW_ALPHA
 from config.exp_4_continuous_spectral import CONFIG as WIDE_ALPHA
+from config.exp_5_2 import CONFIG as LEARNED_ALPHA
 from config.onetrans import CONFIG as MODEL
 from config.paths import CONFIG as PATHS
 from src.data.dataset import collate_batch
 from src.experiments import continuous_spectral as spectral
 from src.experiments.diagnostics import evaluate
 from src.experiments.runner import resolve_device, train_model
+from src.models.onetrans_diagnostic import OneTransDiagnostic
 from src.models.ranking_baselines import MODELS, RankingBaseline
 from src.utils.logging import setup_logger
 from src.utils.seed import set_seed
 
 DEFAULTS = ["baseline_frozen_prefix", "global_learned_expert_mix", "continuous_representation_mix"]
+LEARNED_ALPHA_MODELS = ("onetrans", *MODELS)
 
 
-def prepare_baseline(name, dataset, seed, debug, device):
+def _matches_baseline(path, signature):
+    if not path.is_file():
+        return False
+    try:
+        metrics = json.loads(path.with_name("metrics.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    return isinstance(metrics, dict) and metrics.get("signature") == signature
+
+
+def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
     path = spectral._baseline_path(seed)
     metrics_path = path.with_name("metrics.json")
     cfg = spectral.EXP_4
     dataset_dir = PATHS["processed_dataset_dirs"][dataset]
+    model_cfg = {**MODEL, "use_residual_gate": False} if name == "onetrans" else MODEL
     signature = spectral._sha256({
-        "model": name, "model_config": MODEL, "dataset": dataset, "seed": seed,
+        "model": name, "model_config": model_cfg, "dataset": dataset, "seed": seed,
         "debug": cfg["debug"] if debug else None, "micro_batch": cfg["training"]["max_micro_batch"],
         "inputs": {p.name: spectral._checkpoint_stat(p) for p in dataset_dir.iterdir()
                    if p.suffix in {".json", ".parquet"}},
     })
-    if path.exists() and metrics_path.exists():
-        try:
-            cached = json.loads(metrics_path.read_text())
-        except json.JSONDecodeError:
-            cached = {}
-        if cached.get("signature") == signature:
-            return
+    if _matches_baseline(path, signature):
+        return path
+    if reuse_path is not None and _matches_baseline(reuse_path, signature):
+        return reuse_path
     path.parent.mkdir(parents=True, exist_ok=True)
     logger = setup_logger(f"pretrain_{name}_{seed}", path.with_name("train.log"))
     set_seed(seed)
     bundle = spectral._setup_data(dataset, debug)
-    model = RankingBaseline(name, bundle["data"].vocab_sizes(), MODEL).to(device)
+    vocab = bundle["data"].vocab_sizes()
+    model = (OneTransDiagnostic(vocab, model_cfg) if name == "onetrans"
+             else RankingBaseline(name, vocab, model_cfg)).to(device)
     max_batch = cfg["training"]["max_micro_batch"]
     model, training = train_model(
         model, bundle["datasets"], seed, cfg["experiment"], logger, device,
@@ -61,8 +74,10 @@ def prepare_baseline(name, dataset, seed, debug, device):
         metrics[split] = spectral._metric_dict(result["y_true"], result["y_pred"])
     torch.save({"model_state": model.state_dict()}, path.with_suffix(".tmp"))
     os.replace(path.with_suffix(".tmp"), path)
-    spectral._write_json(metrics_path, {"signature": signature, "model": name, "seed": seed, "dataset": dataset,
-                                        "model_config": MODEL, "training": training, **metrics})
+    spectral._write_json(metrics_path, {"signature": signature, "model": name, "seed": seed,
+                                        "dataset": dataset, "model_config": model_cfg,
+                                        "training": training, **metrics})
+    return path
 
 
 @contextmanager
@@ -77,36 +92,57 @@ def spectral_config(cfg):
         spectral.EXP_4, spectral.EXP_ID, spectral.EXP4_ALPHAS = previous
 
 
-def run_transfer(args):
+def run_transfer(args, *, learned_alpha=False):
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         raise ValueError("Run one process per model. Select models with --models.")
     device = resolve_device(args.device)
     seeds = args.seeds or MODEL["seeds"]
-    conditions = args.conditions or DEFAULTS
-    for name in (args.models or MODELS):
-        cfg = copy.deepcopy(LOW_ALPHA)
-        if args.grid == "wide":
+    base_config = LEARNED_ALPHA if learned_alpha else LOW_ALPHA
+    defaults = LEARNED_ALPHA["default_conditions"] if learned_alpha else DEFAULTS
+    conditions = args.conditions or defaults
+    models = LEARNED_ALPHA_MODELS if learned_alpha else MODELS
+    grid = args.grid or "low"
+    for name in (args.models or models):
+        cfg = copy.deepcopy(base_config)
+        if not learned_alpha and grid == "wide":
             cfg["spectral"].update(WIDE_ALPHA["spectral"])
             cfg["conditions"] = {**WIDE_ALPHA["conditions"], "continuous_representation_mix":
                                  LOW_ALPHA["conditions"]["continuous_representation_mix"]}
             cfg["spectral"]["continuous"].update(alpha_min=0.5, alpha_max=4.0)
-        stage = f"exp_5_{args.dataset}_{name}" + ("_debug" if args.debug else "")
-        experiment = f"{stage}_{args.grid}"
+        suffix = "_debug" if args.debug else ""
+        stage = f"exp_5_{args.dataset}_{name}{suffix}"
+        experiment = (f"exp_5_2_{args.dataset}_{name}{suffix}" if learned_alpha
+                      else f"{stage}_{grid}")
         cfg.update(experiment=experiment, summary_alias=f"summary_{experiment}")
         cfg["model"]["backbone"] = name
         cfg["training"]["max_micro_batch"] = 32
         cfg["evaluation"].update(max_batch_size=64, ner_batch_size=32)
         cfg["debug"].update(ner_batch_size=32)
         cfg["calibration"]["batch_size"] = 64
-        cfg["baseline_checkpoint"] = str(PATHS["results_root"] / "runs" / stage /
-                                         "baseline" / "seed_{seed}" / "checkpoint.pt")
-        # Runs in the same model directory share checkpoints and summary files.
-        stage_dir = PATHS["results_root"] / "runs" / stage
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        with (stage_dir / ".run.lock").open("a") as lock, spectral_config(cfg):
+        runs_root = PATHS["results_root"] / "runs"
+        legacy_dir = runs_root / stage
+        baseline_dir = runs_root / experiment if learned_alpha else legacy_dir
+        checkpoint = baseline_dir / "baseline" / "seed_{seed}" / "checkpoint.pt"
+        cfg["baseline_checkpoint"] = str(checkpoint)
+        # Share the lock when the two experiments can use the same baseline files.
+        lock_dir = baseline_dir if name == "onetrans" else legacy_dir
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / ".run.lock").open("a") as lock, spectral_config(cfg):
             fcntl.flock(lock, fcntl.LOCK_EX)
-            spectral.resolve_conditions(conditions)
-            for seed in seeds:
-                prepare_baseline(name, args.dataset, seed, args.debug, device)
-            spectral.run_experiment_4(args.dataset, seeds, args.device, args.debug,
-                                      args.skip_existing, conditions)
+            specs = spectral.resolve_conditions(conditions)
+            if learned_alpha:
+                for seed in seeds:
+                    cfg["baseline_checkpoint"] = str(checkpoint)
+                    reuse_path = legacy_dir / "baseline" / f"seed_{seed}" / "checkpoint.pt"
+                    selected = prepare_baseline(name, args.dataset, seed, args.debug, device,
+                                                reuse_path=reuse_path)
+                    cfg["baseline_checkpoint"] = str(selected)
+                    for condition, spec in specs:
+                        spectral.run_condition_4(condition, spec, args.dataset, seed,
+                                                 args.device, args.debug, args.skip_existing)
+                spectral.summarize_exp_4()
+            else:
+                for seed in seeds:
+                    prepare_baseline(name, args.dataset, seed, args.debug, device)
+                spectral.run_experiment_4(args.dataset, seeds, args.device, args.debug,
+                                          args.skip_existing, conditions)
