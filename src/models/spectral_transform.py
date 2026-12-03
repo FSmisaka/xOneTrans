@@ -152,6 +152,22 @@ def build_spectral_transform(sigma: torch.Tensor, v: torch.Tensor, alpha: float,
     }
 
 
+def match_spectral_rms(sigma: torch.Tensor, transform: Dict, mode: str) -> Dict:
+    """Construct a centered scale-only or shape-only control on the reference tokens."""
+    rms_ratio = transform["sigma_alpha"].norm() / sigma.norm()
+    if not torch.isfinite(rms_ratio) or rms_ratio <= 0:
+        raise ValueError("RMS controls require a finite, nonzero reference spectrum")
+    if mode == "scale_only":
+        matrix = rms_ratio * torch.eye(sigma.numel(), dtype=sigma.dtype, device=sigma.device)
+        output_sigma = sigma * rms_ratio
+    elif mode == "shape_only":
+        matrix = transform["T"] / rms_ratio
+        output_sigma = transform["sigma_alpha"] / rms_ratio
+    else:
+        raise ValueError(f"unknown RMS control: {mode}")
+    return {**transform, "T": matrix, "sigma_alpha": output_sigma}
+
+
 def apply_spectral_transform(states: torch.Tensor, mask: Optional[torch.Tensor],
                              mu_ref: torch.Tensor, transform: torch.Tensor,
                              alpha: float = 1.0) -> torch.Tensor:

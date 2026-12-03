@@ -37,6 +37,18 @@ def _matches_baseline(path, signature):
     return isinstance(metrics, dict) and metrics.get("signature") == signature
 
 
+def baseline_cache_signature(name, dataset, seed, debug, cfg):
+    dataset_dir = PATHS["processed_dataset_dirs"][dataset]
+    model_cfg = {**MODEL, "use_residual_gate": False} if name == "onetrans" else MODEL
+    return spectral._sha256({
+        "model": name, "model_config": model_cfg, "dataset": dataset, "seed": seed,
+        "debug": cfg["debug"] if debug else None, "micro_batch": cfg["training"]["max_micro_batch"],
+        **({"cuda_throughput": True} if cfg["training"].get("cuda_throughput") else {}),
+        "inputs": {p.name: spectral._checkpoint_stat(p) for p in dataset_dir.iterdir()
+                   if p.suffix in {".json", ".parquet"}},
+    })
+
+
 def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
     path = spectral._baseline_path(seed)
     metrics_path = path.with_name("metrics.json")
@@ -44,15 +56,8 @@ def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
     cuda_fast = cfg["training"].get("cuda_throughput", False)
     max_batch = cfg["training"]["max_micro_batch"]
     eval_batch = cfg["evaluation"]["max_batch_size"] if cuda_fast else max_batch
-    dataset_dir = PATHS["processed_dataset_dirs"][dataset]
     model_cfg = {**MODEL, "use_residual_gate": False} if name == "onetrans" else MODEL
-    signature = spectral._sha256({
-        "model": name, "model_config": model_cfg, "dataset": dataset, "seed": seed,
-        "debug": cfg["debug"] if debug else None, "micro_batch": max_batch,
-        **({"cuda_throughput": True} if cuda_fast else {}),
-        "inputs": {p.name: spectral._checkpoint_stat(p) for p in dataset_dir.iterdir()
-                   if p.suffix in {".json", ".parquet"}},
-    })
+    signature = baseline_cache_signature(name, dataset, seed, debug, cfg)
     if _matches_baseline(path, signature):
         return path
     if reuse_path is not None and _matches_baseline(reuse_path, signature):

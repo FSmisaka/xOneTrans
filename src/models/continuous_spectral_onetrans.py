@@ -22,12 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.models.conditional_spectral_transform import ConditionalSpectralTransform
 from src.models.onetrans_diagnostic import MLPBlock, OneTransDiagnostic
-from src.models.spectral_transform import apply_spectral_transform
+from src.models.spectral_band_residual import SpectralBandResidual
+from src.models.spectral_transform import apply_spectral_transform, match_spectral_rms
 
 LEARNED_ALPHA_MODES = {
     "global_learned_alpha": "global",
     "contextual_learned_alpha": "contextual",
 }
+RMS_CONTROL_MODES = {"matched_rms_scale": "scale_only", "preserved_rms_spectrum": "shape_only"}
+SINGLE_TRANSFORM_KINDS = ("single", *RMS_CONTROL_MODES)
 
 
 def logit_from_prob(prob: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
@@ -87,6 +90,12 @@ class ContinuousSpectralOneTrans(nn.Module):
         self.basis_metadata: Dict = {}
         self.baseline_checkpoint: Optional[str] = None
         self.learned_transform = None
+        self.band_transform = None
+        self.report_rms = condition_cfg.get("report_rms", False)
+        self.fixed_transform_stats = {}
+        if self.kind == "band_residual":
+            self.band_transform = SpectralBandResidual(
+                self.token_dim, condition_cfg["basis"], **spectral_cfg["band_residual"])
         context_dim = self.token_dim + self.readout_dim
         if self.kind in LEARNED_ALPHA_MODES:
             self.learned_transform = ConditionalSpectralTransform(
@@ -135,6 +144,10 @@ class ContinuousSpectralOneTrans(nn.Module):
 
     def set_spectral_basis(self, basis: Dict, transforms: List[Dict],
                            alpha_nodes: List[float], quad_weights: List[float]) -> None:
+        if self.band_transform is not None:
+            self.band_transform.set_basis(basis)
+            self.basis_metadata = dict(basis.get("metadata", {}))
+            return
         if self.learned_transform is not None:
             self.learned_transform.set_basis(basis)
             self.basis_metadata = dict(basis.get("metadata", {}))
@@ -164,13 +177,22 @@ class ContinuousSpectralOneTrans(nn.Module):
                 device=self.mu_ref.device, dtype=torch.float32)
             self.basis_metadata = dict(basis.get("metadata", {}))
             return
-        if self.kind == "single":
+        if self.kind in SINGLE_TRANSFORM_KINDS:
             idx = int(min(range(len(alpha_nodes)),
                           key=lambda i: abs(float(alpha_nodes[i]) - self.fixed_alpha)))
             active_alphas = [float(alpha_nodes[idx])]
             active_quad = [1.0]
-            active_transforms = [transforms[idx]]
-            active_sigma = [transforms[idx]["sigma_alpha"]]
+            transform = transforms[idx]
+            if self.kind in RMS_CONTROL_MODES:
+                transform = match_spectral_rms(basis["sigma"], transform, RMS_CONTROL_MODES[self.kind])
+            if self.report_rms:
+                reference_norm = basis["sigma"].norm()
+                self.fixed_transform_stats = {
+                    "calibration_rms_ratio": float(transform["sigma_alpha"].norm() / reference_norm),
+                    "legacy_rms_ratio": float(transforms[idx]["sigma_alpha"].norm() / reference_norm),
+                }
+            active_transforms = [transform]
+            active_sigma = [transform["sigma_alpha"]]
         else:
             active_alphas = [float(a) for a in alpha_nodes]
             active_quad = [float(q) for q in quad_weights]
@@ -182,6 +204,11 @@ class ContinuousSpectralOneTrans(nn.Module):
         q = torch.tensor(active_quad, dtype=torch.float32, device=self.mu_ref.device)
         self.active_quad_weights = q / q.sum().clamp_min(1e-30)
         self.basis_metadata = dict(basis.get("metadata", {}))
+
+    def transform_statistics(self) -> Dict:
+        if self.band_transform is not None:
+            return self.band_transform.statistics()
+        return self.fixed_transform_stats
 
     def freeze_prefix(self) -> None:
         if isinstance(self.base, OneTransDiagnostic):
@@ -232,6 +259,11 @@ class ContinuousSpectralOneTrans(nn.Module):
         return simpson_weights(scores, self.active_quad_weights)
 
     def _transformed_s(self, s_pre: torch.Tensor, mask: torch.Tensor) -> List[torch.Tensor]:
+        if self.report_rms:
+            # Keep all three RMS interventions at the same computation precision.
+            with torch.autocast(device_type=s_pre.device.type, enabled=False):
+                return [apply_spectral_transform(s_pre, mask, self.mu_ref, self.T_alphas[0],
+                                                 alpha=self.fixed_alpha)]
         return [
             apply_spectral_transform(s_pre, mask, self.mu_ref, self.T_alphas[k],
                                      alpha=float(self.active_alphas[k]))
@@ -268,6 +300,16 @@ class ContinuousSpectralOneTrans(nn.Module):
         if log_alpha_override is not None:
             raise ValueError("log_alpha_override requires a learned-alpha condition")
 
+        if self.band_transform is not None:
+            s_adapted = self.band_transform(s_pre, mask)
+            final = self._final(s_adapted, ns_pre, mask)
+            out = {"logit": final["logit"], "pred": final["pred"],
+                   "alpha_nodes": self.active_alphas, "hist_mask": mask,
+                   "final_mask": final["hist_mask"]}
+            if return_states:
+                out.update(s_pre=s_pre, s_adapted=s_adapted, s_final_adapted=final["s_final"])
+            return out
+
         if self.kind == "continuous_representation_mix":
             context = self._context(s_pre, ns_pre, mask)
             weights = self._mixture_weights(context, batch_size)
@@ -293,7 +335,7 @@ class ContinuousSpectralOneTrans(nn.Module):
 
         s_alphas = self._transformed_s(s_pre, mask)
 
-        if self.kind == "single":
+        if self.kind in SINGLE_TRANSFORM_KINDS:
             final = self._final(s_alphas[0], ns_pre, mask)
             logit = final["logit"]
             prob = torch.sigmoid(logit)

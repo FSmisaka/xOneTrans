@@ -125,6 +125,8 @@ def _run_signature(seed: int, condition: str, spec: Dict, dataset: str, baseline
         "baseline_checkpoint": str(baseline),
         "baseline_checkpoint_stat": _checkpoint_stat(baseline),
     }
+    if "source_control" in EXP_4:
+        payload["source_control"] = EXP_4["source_control"]
     return _sha256(payload)
 
 
@@ -469,7 +471,8 @@ def compute_ner_metrics(model, datasets, device, max_len: int, debug: bool) -> D
     }
     if valid["representation"] is not None or test["representation"] is not None:
         core = model.module if hasattr(model, "module") else model
-        key = "adapted_representation" if core.learned_transform is not None else "representation_mix"
+        adapted = core.learned_transform is not None or core.band_transform is not None
+        key = "adapted_representation" if adapted else "representation_mix"
         result[key] = {"valid_pre": _ner(valid["representation"]),
                        "valid_post": _ner(valid["final_representation"]),
                        "test_pre": _ner(test["representation"]),
@@ -849,12 +852,15 @@ def _combine_split_payloads(valid_payload: Dict, test_payload: Dict) -> Dict:
                                     for name in ("pre", "post")}
     if "alpha_stats" in valid:
         per_seed["alpha_stats"] = {"valid": valid["alpha_stats"], "test": test["alpha_stats"]}
+    for key in ("transform_stats", "source_control"):
+        if key in valid:
+            per_seed[key] = valid[key]
     return per_seed
 
 
 def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
                     device_arg: str = "auto", debug: bool = False,
-                    skip_existing: bool = False) -> Optional[Dict]:
+                    skip_existing: bool = False, reference_basis: Optional[Dict] = None) -> Optional[Dict]:
     ensure_dist()
     ddp = torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
     rank = torch.distributed.get_rank() if ddp else 0
@@ -930,8 +936,18 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
     model = model.to(device)
     if logger:
         logger.info(f"baseline checkpoint loaded: {baseline_path}")
-    basis_payload = _ensure_basis(model, datasets, device, run_dir, signature,
-                                  dataset_key, seed, baseline_path, debug, rank, ddp)
+    if reference_basis is None:
+        basis_payload = _ensure_basis(model, datasets, device, run_dir, signature,
+                                      dataset_key, seed, baseline_path, debug, rank, ddp)
+    else:
+        metadata = {**reference_basis["metadata"],
+                    "source_run_signature": reference_basis["metadata"]["run_signature"],
+                    "run_signature": signature, "spectral_config": EXP_4["spectral"]}
+        basis_payload = {**reference_basis, "metadata": metadata,
+                         "basis": {**reference_basis["basis"], "metadata": metadata}}
+        if rank == 0:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(basis_payload, run_dir / "spectral_basis.pt")
     model.set_spectral_basis(basis_payload["basis"], basis_payload["transforms"],
                              basis_payload["alpha_nodes"], basis_payload["quadrature_weights"])
     if ddp:
@@ -947,6 +963,7 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
             "calibration": EXP_4["calibration"], "spectral": EXP_4["spectral"],
             "training": EXP_4["training"], "evaluation": EXP_4["evaluation"],
             "spectral_basis_metadata": basis_payload["metadata"],
+            **({"source_control": EXP_4["source_control"]} if "source_control" in EXP_4 else {}),
         })
     train_info = _train_condition(model, datasets, seed, condition, spec, signature,
                                   run_dir, device, ddp, logger, debug, max_len)
@@ -1051,6 +1068,10 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
         test_payload["alpha_stats"] = alpha_stats["test"]
         per_seed["alpha_stats"] = alpha_stats
         _write_json(run_dir / "alpha_stats.json", alpha_stats)
+    for key, value in (("transform_stats", core.transform_statistics()),
+                       ("source_control", EXP_4.get("source_control"))):
+        if value:
+            valid_payload[key] = test_payload[key] = per_seed[key] = value
     _write_json(run_dir / "metrics_valid.json", valid_payload)
     _write_json(run_dir / "model_summary.json", model_summary)
     _write_json(run_dir / "alpha_weight_stats.json", {"valid": weight_valid, "test": weight_test})
@@ -1191,6 +1212,9 @@ def _aggregate_condition(rs: List[Dict]) -> Dict:
                     for key in ("mean", "std", "min", "max", "p10", "p50", "p90")}
             for split in ("valid", "test")
         }
+    if first.get("transform_stats"):
+        entry["transform_stats"] = {key: _mean_std([r["transform_stats"][key] for r in rs])
+                                    for key in first["transform_stats"]}
     for key in ("n_params_total", "n_params_trainable", "n_params_frozen",
                 "train_seconds", "peak_memory_mb"):
         entry[key] = _mean_std([r.get("model_summary", {}).get(key) for r in rs])
@@ -1210,6 +1234,8 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
             ra = by_key.get((comparison, seed))
             rb = ra if baseline == "shuffled_alpha" else by_key.get((baseline, seed))
             if ra is None or rb is None:
+                continue
+            if ra.get("source_control") != rb.get("source_control"):
                 continue
             a, b = getter_a(ra), getter_b(rb)
             if a is None or b is None:
@@ -1283,7 +1309,11 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
     contexts = [("contextual_learned_expert_mix", "uniform_expert_mix"),
                 ("contextual_learned_expert_mix", "global_learned_expert_mix"),
                 ("contextual_learned_expert_mix", "contextual_representation_mix"),
-                ("contextual_learned_alpha", "global_learned_alpha")]
+                ("contextual_learned_alpha", "global_learned_alpha"),
+                ("fixed_alpha_0.70710678", "matched_rms_scale"),
+                ("preserved_rms_spectrum", "matched_rms_scale"),
+                ("preserved_rms_spectrum", "fixed_alpha_0.70710678"),
+                ("spectral_band_residual", "random_basis_band_residual")]
     for comparison, baseline_name in contexts:
         comp_seeds = [int(r["seed"]) for r in runs if r["condition"] == comparison]
         base_fusion_seeds = [int(r["seed"]) for r in runs if r["condition"] == baseline_name]

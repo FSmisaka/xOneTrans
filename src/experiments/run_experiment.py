@@ -263,32 +263,38 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp", required=True,
                         choices=["1_1", "1_2", "1_3", "1_4", "2_1", "2_2", "2_3",
-                                 "3", "4", "4_2", "4_3", "5", "5_2"])
+                                 "3", "4", "4_2", "4_3", "5", "5_2", "5_3", "5_4"])
     from src.models.ranking_baselines import MODELS
     parser.add_argument("--models", nargs="+", choices=("onetrans", *MODELS),
-                        help="exp 5/5_2: backbones to train")
+                        help="exp 5 series: backbones to train")
     parser.add_argument("--grid", choices=["low", "wide"], help="exp 5: alpha interval (default: low)")
     parser.add_argument("--dataset", required=True, choices=["1k", "27k"])
     parser.add_argument("--seeds", nargs="+", type=int, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--cuda-throughput", action="store_true",
-                        help="exp 5_2: larger batches, BF16 training and fast CUDA data loading")
+                        help="exp 5_2 to 5_4: larger batches, BF16 training and fast CUDA loading")
     parser.add_argument("--cuda-micro-batch", type=int, default=None,
-                        help="exp 5_2: per-GPU training batch for --cuda-throughput (default: 512)")
+                        help="per-GPU training batch for --cuda-throughput (default: 512)")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--skip-existing", action="store_true",
                         help="skip (experiment, condition, seed) runs whose metrics JSON already exists")
     parser.add_argument("--conditions", nargs="+", default=None,
-                        help="exp 3/4/5/5_2: subset of configured conditions")
+                        help="exp 3/4/5: subset of configured conditions")
     parser.add_argument("--sweep", action="store_true",
                         help="exp 3: run the configured lambda sweep")
     parser.add_argument("--ner-lambda", type=float, default=None,
                         help="exp 3: override the high_only/low_only/dual_split lambda")
     args = parser.parse_args()
-    if args.cuda_throughput and args.exp != "5_2":
-        parser.error("--cuda-throughput is available for --exp 5_2")
+    if args.cuda_throughput and args.exp not in ("5_2", "5_3", "5_4"):
+        parser.error("--cuda-throughput is available for --exp 5_2, 5_3 and 5_4")
     if args.cuda_micro_batch is not None and not args.cuda_throughput:
         parser.error("--cuda-micro-batch requires --cuda-throughput")
+    if args.exp in ("5_3", "5_4"):
+        from src.experiments.spectral_followup import run_followup
+        if args.grid is not None:
+            parser.error("--grid is available for --exp 5")
+        run_followup(args)
+        return
     if args.exp in ("5", "5_2"):
         from src.experiments.baseline_transfer import run_transfer
         if args.exp == "5" and "onetrans" in (args.models or ()):

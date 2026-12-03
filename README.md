@@ -148,3 +148,25 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/52_run_exp_5_2.sh --device cuda \
 ```
 
 `--cuda-throughput` 从 micro-batch 512 和 4 次梯度累积起步，有效 batch 为 2048。此模式在 baseline 预训练和谱变换微调阶段都启用 BF16、fused Adam 和批量数据组装，评估沿用 FP32。可以用 `--cuda-micro-batch 256` 或 `--cuda-micro-batch 1024` 调整显存与吞吐，训练日志每轮提供 `train throughput`。服务器缺少可匹配的 baseline checkpoint 时，脚本会从头训练。此模式的结果和 checkpoint 目录带有 `_cuda_mb512` 等后缀，续跑时沿用同一 micro-batch 即可复用已完成的记录。
+
+## 实验 5.3 和 5.4 · 谱形状消融与分段残差
+
+在保存有 exp_5_2 原运行目录的服务器上执行以下命令。默认使用 KuaiRand-1K、种子 2026／2027／2028 与 CUDA micro-batch 512。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/53_run_exp_5_3.sh --device cuda --cuda-throughput --skip-existing
+CUDA_VISIBLE_DEVICES=1 bash scripts/54_run_exp_5_4.sh --device cuda --cuda-throughput --models onetrans --skip-existing
+CUDA_VISIBLE_DEVICES=2 bash scripts/54_run_exp_5_4.sh --device cuda --cuda-throughput --models mixformer --skip-existing
+```
+
+两组实验从 exp_5_2 的**预训练 checkpoint**重新微调末层，直接复用该实验保存的 **α=1 指标、训练集谱基与训练配置**。运行参数应选中同一套数据、种子和设备配置。脚本会检查源文件和签名，缺少或不匹配时停止。源运行目录需保留预训练 checkpoint、对应 `metrics.json`，以及 `baseline_frozen_prefix` 的配置、指标和谱基。每个新实验的 `reused_control.json` 记录复用来源。
+
+**exp_5_3** 针对 OneTrans。三个新条件都以同一训练集中心为基准，谱变换用 FP32。
+
+- `fixed_alpha_0.70710678` 使用旧的固定 α 变换。
+- `matched_rms_scale` 整体缩放中心化表示，使校准集 RMS 与固定 α 条件一致。
+- `preserved_rms_spectrum` 保留固定 α 所产生的谱形状，将校准集 RMS 恢复到原值。
+
+**exp_5_4** 默认覆盖 OneTrans 和 MixFormer。两组各自学习三个全局增益，从 1 初始化，限制在约 0.9–1.1。真实谱基按显著奇异方向的排序分成三段。随机对照在同一个显著子空间内随机做正交旋转，使用相同的分段大小和增益上限。两个条件都保留非显著方向。
+
+查看 `results/metrics/exp_5_3_1k_onetrans_cuda_mb512/paired_deltas.csv` 和 `results/metrics/exp_5_4_1k_<model>_cuda_mb512/paired_deltas.csv`。5.3 同时汇总三组与 α=1 的配对差值，以及三组之间的配对差值。5.4 汇总两种基底相对 α=1 的差值及真实基底相对随机基底的差值。`summary.json` 的 `transform_stats` 记录校准 RMS、实际残差强度和学出的分段增益。
