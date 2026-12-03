@@ -263,7 +263,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp", required=True,
                         choices=["1_1", "1_2", "1_3", "1_4", "2_1", "2_2", "2_3",
-                                 "3", "4", "4_2", "4_3", "5", "5_2", "5_3", "5_4"])
+                                 "3", "4", "4_2", "4_3", "5", "5_2", "5_3", "5_4", "5_5"])
     from src.models.ranking_baselines import MODELS
     parser.add_argument("--models", nargs="+", choices=("onetrans", *MODELS),
                         help="exp 5 series: backbones to train")
@@ -284,7 +284,21 @@ def main():
                         help="exp 3: run the configured lambda sweep")
     parser.add_argument("--ner-lambda", type=float, default=None,
                         help="exp 3: override the high_only/low_only/dual_split lambda")
+    parser.add_argument("--arm", choices=["old_on_5_3", "new_on_4_2"],
+                        help="exp 5_5: run one crossover arm (default: both)")
+    parser.add_argument("--old-checkpoint", help="exp 5_5: exp3 checkpoint path, accepts {seed}")
+    parser.add_argument("--new-checkpoint", help="exp 5_5: exp5.2 pretrained checkpoint path, accepts {seed}")
     args = parser.parse_args()
+    if args.exp == "5_5":
+        from src.experiments.spectral_crossover import run_crossover
+        if args.grid or args.models not in (None, ["onetrans"]) or args.conditions:
+            parser.error("exp 5_5 runs the paired OneTrans conditions; use --arm to select a workflow")
+        if args.cuda_micro_batch not in (None, 512):
+            parser.error("exp 5_5 uses the recorded exp 5_3 CUDA mb512 profile")
+        run_crossover(args)
+        return
+    if args.arm or args.old_checkpoint or args.new_checkpoint:
+        parser.error("--arm, --old-checkpoint and --new-checkpoint require --exp 5_5")
     if args.cuda_throughput and args.exp not in ("5_2", "5_3", "5_4"):
         parser.error("--cuda-throughput is available for --exp 5_2, 5_3 and 5_4")
     if args.cuda_micro_batch is not None and not args.cuda_throughput:

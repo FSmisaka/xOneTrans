@@ -100,6 +100,18 @@ def spectral_config(cfg):
         spectral.EXP_4, spectral.EXP_ID, spectral.EXP4_ALPHAS = previous
 
 
+def configure_transfer_batches(cfg, micro_batch, cuda_fast):
+    cfg["training"]["max_micro_batch"] = micro_batch
+    cfg["evaluation"].update(max_batch_size=64, ner_batch_size=32)
+    cfg["debug"].update(ner_batch_size=32)
+    cfg["calibration"]["batch_size"] = 64
+    if cuda_fast:
+        cfg["training"].update(cuda_throughput=True, accum_steps_multiplier=1)
+        cfg["evaluation"].update(max_batch_size=micro_batch, ner_batch_size=micro_batch)
+        cfg["debug"]["ner_batch_size"] = micro_batch
+        cfg["calibration"]["batch_size"] = micro_batch
+
+
 def run_transfer(args, *, learned_alpha=False):
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         raise ValueError("Run one process per model. Select models with --models.")
@@ -135,15 +147,7 @@ def run_transfer(args, *, learned_alpha=False):
             experiment += f"_cuda_mb{micro_batch}"
         cfg.update(experiment=experiment, summary_alias=f"summary_{experiment}")
         cfg["model"]["backbone"] = name
-        cfg["training"]["max_micro_batch"] = micro_batch
-        cfg["evaluation"].update(max_batch_size=64, ner_batch_size=32)
-        cfg["debug"].update(ner_batch_size=32)
-        cfg["calibration"]["batch_size"] = 64
-        if cuda_fast:
-            cfg["training"].update(cuda_throughput=True, accum_steps_multiplier=1)
-            cfg["evaluation"].update(max_batch_size=micro_batch, ner_batch_size=micro_batch)
-            cfg["debug"]["ner_batch_size"] = micro_batch
-            cfg["calibration"]["batch_size"] = micro_batch
+        configure_transfer_batches(cfg, micro_batch, cuda_fast)
         runs_root = PATHS["results_root"] / "runs"
         legacy_dir = runs_root / stage
         baseline_dir = runs_root / experiment if learned_alpha else legacy_dir

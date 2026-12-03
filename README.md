@@ -170,3 +170,16 @@ CUDA_VISIBLE_DEVICES=2 bash scripts/54_run_exp_5_4.sh --device cuda --cuda-throu
 **exp_5_4** 默认覆盖 OneTrans 和 MixFormer。两组各自学习三个全局增益，从 1 初始化，限制在约 0.9–1.1。真实谱基按显著奇异方向的排序分成三段。随机对照在同一个显著子空间内随机做正交旋转，使用相同的分段大小和增益上限。两个条件都保留非显著方向。
 
 查看 `results/metrics/exp_5_3_1k_onetrans_cuda_mb512/paired_deltas.csv` 和 `results/metrics/exp_5_4_1k_<model>_cuda_mb512/paired_deltas.csv`。5.3 同时汇总三组与 α=1 的配对差值，以及三组之间的配对差值。5.4 汇总两种基底相对 α=1 的差值及真实基底相对随机基底的差值。`summary.json` 的 `transform_stats` 记录校准 RMS、实际残差强度和学出的分段增益。
+
+## 实验 5.5 · OneTrans checkpoint 与末层微调流程交叉对照
+
+在保存原预训练权重和 KuaiRand-1K 数据的机器上，先跑一个配对种子，再补齐三个种子。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/55_run_exp_5_5.sh --device cuda --seeds 2026 --skip-existing
+CUDA_VISIBLE_DEVICES=0 bash scripts/55_run_exp_5_5.sh --device cuda --skip-existing
+```
+
+`--arm old_on_5_3` 读取 exp3 的 `single_baseline/seed_{seed}/checkpoint_best_mix.pt`，使用 exp_5_3 的单卡 CUDA BF16、micro-batch 上限 512 配置。`--arm new_on_4_2` 读取 exp_5_2 CUDA mb512 的 OneTrans 预训练权重，优先按原 identity 运行的 config.yaml 定位，使用 exp_4_2 的梯度累积、校准和评估配置。可单独用 torchrun 启动后一组以匹配原 exp_4_2 的卡数。默认依次运行两组，第二组沿用同一张卡。迁移权重后可传 `--old-checkpoint '/path/seed_{seed}/checkpoint_best_mix.pt'` 和 `--new-checkpoint '/path/seed_{seed}/checkpoint.pt'`。两组的输入均为谱干预前的权重。`--debug` 使用同一批权重，在小数据子集上微调并写入独立目录。
+
+每个种子重新训练 α=1 和 α=0.70710678 两个条件，共享从本组 checkpoint 的训练集前缀拟合的谱基。两组各自输出 `results/metrics/exp_5_5_1k_<arm>*/paired_deltas.csv` 与 `summary.json`。查看 `primary.auc` 和 `primary.logloss` 的 valid/test 同种子差值，正值表示固定 α 的指标高于 identity。新权重搭配旧流程的目录名还记录设备类型和进程数。
