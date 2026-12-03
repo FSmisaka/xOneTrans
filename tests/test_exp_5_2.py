@@ -2,11 +2,14 @@
 
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+from src.data.dataset import KuaiRandSequenceDataset, UserHistoryStore, collate_batch
 from src.models.conditional_spectral_transform import ConditionalSpectralTransform
 from src.models.continuous_spectral_onetrans import ContinuousSpectralOneTrans
 from src.models.ranking_baselines import MODELS
@@ -16,6 +19,30 @@ from tests.test_exp_4 import _basis, _transforms
 
 
 MAX_LOG_ALPHA = math.log(8.0)
+
+
+class KuaiRandBatchTests(unittest.TestCase):
+    def test_vectorized_batch_matches_individual_rows(self):
+        history = UserHistoryStore.__new__(UserHistoryStore)
+        history.offsets = np.array([0, 3, 3, 5])
+        history.items = np.array([1, 2, 3, 4, 5], dtype=np.int32)
+        history.actions = np.array([6, 7, 8, 9, 10], dtype=np.int32)
+        dataset = KuaiRandSequenceDataset.__new__(KuaiRandSequenceDataset)
+        dataset.data = SimpleNamespace(history=history)
+        dataset.transform = dataset.shuffle_history_seed = None
+        dataset.max_len = 2
+        dataset.user_index = np.array([0, 1, 2, 0])
+        dataset.position = np.array([3, 0, 1, 1])
+        dataset.item_index = np.array([2, 5, 1, 3])
+        dataset.label = np.array([1, 0, 0, 1], dtype=np.float32)
+        dataset.user_cols = {"user_feature": np.array([1, 2, 3, 1])}
+        dataset.ctx_cols = dataset.item_cols = {}
+        for rows in ([1], [2, 0, 1, 2, 3]):
+            expected = collate_batch([dataset[i] for i in rows])
+            actual = dataset.collate_indices(rows)
+            self.assertEqual(actual.keys(), expected.keys())
+            for key, value in expected.items():
+                torch.testing.assert_close(actual[key], value, rtol=0, atol=0)
 
 
 class ConditionalSpectralTransformTests(unittest.TestCase):

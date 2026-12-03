@@ -21,7 +21,7 @@ def evaluate(model, loader, device, gate_override: str = None) -> Dict[str, np.n
     model.eval()
     preds, labels = [], []
     for batch in loader:
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = {k: v.to(device, non_blocking=loader.pin_memory) for k, v in batch.items()}
         out = model(batch, gate_override=gate_override)
         preds.append(out["pred"].float().cpu().numpy())
         labels.append(batch["label"].cpu().numpy())

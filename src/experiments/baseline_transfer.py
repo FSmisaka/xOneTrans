@@ -8,14 +8,13 @@ import os
 from contextlib import contextmanager
 
 import torch
-from torch.utils.data import DataLoader
 
 from config.exp_4_3_continuous_representation import CONFIG as LOW_ALPHA
 from config.exp_4_continuous_spectral import CONFIG as WIDE_ALPHA
 from config.exp_5_2 import CONFIG as LEARNED_ALPHA
 from config.onetrans import CONFIG as MODEL
 from config.paths import CONFIG as PATHS
-from src.data.dataset import collate_batch
+from src.data.dataset import make_sequence_loader
 from src.experiments import continuous_spectral as spectral
 from src.experiments.diagnostics import evaluate
 from src.experiments.runner import resolve_device, train_model
@@ -42,11 +41,15 @@ def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
     path = spectral._baseline_path(seed)
     metrics_path = path.with_name("metrics.json")
     cfg = spectral.EXP_4
+    cuda_fast = cfg["training"].get("cuda_throughput", False)
+    max_batch = cfg["training"]["max_micro_batch"]
+    eval_batch = cfg["evaluation"]["max_batch_size"] if cuda_fast else max_batch
     dataset_dir = PATHS["processed_dataset_dirs"][dataset]
     model_cfg = {**MODEL, "use_residual_gate": False} if name == "onetrans" else MODEL
     signature = spectral._sha256({
         "model": name, "model_config": model_cfg, "dataset": dataset, "seed": seed,
-        "debug": cfg["debug"] if debug else None, "micro_batch": cfg["training"]["max_micro_batch"],
+        "debug": cfg["debug"] if debug else None, "micro_batch": max_batch,
+        **({"cuda_throughput": True} if cuda_fast else {}),
         "inputs": {p.name: spectral._checkpoint_stat(p) for p in dataset_dir.iterdir()
                    if p.suffix in {".json", ".parquet"}},
     })
@@ -61,15 +64,15 @@ def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
     vocab = bundle["data"].vocab_sizes()
     model = (OneTransDiagnostic(vocab, model_cfg) if name == "onetrans"
              else RankingBaseline(name, vocab, model_cfg)).to(device)
-    max_batch = cfg["training"]["max_micro_batch"]
     model, training = train_model(
         model, bundle["datasets"], seed, cfg["experiment"], logger, device,
         epochs=cfg["debug"]["epochs"] if debug else MODEL["epochs"],
-        accum_steps=math.ceil(MODEL["batch_size"] / max_batch), eval_batch_size=max_batch)
+        accum_steps=math.ceil(MODEL["batch_size"] / max_batch), eval_batch_size=eval_batch,
+        cuda_fast=cuda_fast)
     metrics = {}
     for split in ("valid", "test"):
-        loader = DataLoader(bundle["datasets"][split], batch_size=max_batch,
-                            collate_fn=collate_batch, num_workers=MODEL["num_workers"])
+        loader = make_sequence_loader(bundle["datasets"][split], batch_size=eval_batch,
+                                      cuda_fast=cuda_fast, num_workers=MODEL["num_workers"])
         result = evaluate(model, loader, device)
         metrics[split] = spectral._metric_dict(result["y_true"], result["y_pred"])
     torch.save({"model_state": model.state_dict()}, path.with_suffix(".tmp"))
@@ -96,6 +99,16 @@ def run_transfer(args, *, learned_alpha=False):
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         raise ValueError("Run one process per model. Select models with --models.")
     device = resolve_device(args.device)
+    cuda_fast = getattr(args, "cuda_throughput", False)
+    micro_batch = 32
+    if cuda_fast:
+        if device.type != "cuda":
+            raise ValueError("--cuda-throughput requires a CUDA device")
+        if torch.cuda.get_device_capability(device)[0] < 8:
+            raise ValueError("--cuda-throughput requires native CUDA BF16 support")
+        micro_batch = args.cuda_micro_batch if args.cuda_micro_batch is not None else 512
+        if micro_batch <= 0 or MODEL["batch_size"] % micro_batch:
+            raise ValueError("--cuda-micro-batch must be a positive divisor of the effective batch size")
     seeds = args.seeds or MODEL["seeds"]
     base_config = LEARNED_ALPHA if learned_alpha else LOW_ALPHA
     defaults = LEARNED_ALPHA["default_conditions"] if learned_alpha else DEFAULTS
@@ -113,12 +126,19 @@ def run_transfer(args, *, learned_alpha=False):
         stage = f"exp_5_{args.dataset}_{name}{suffix}"
         experiment = (f"exp_5_2_{args.dataset}_{name}{suffix}" if learned_alpha
                       else f"{stage}_{grid}")
+        if cuda_fast:
+            experiment += f"_cuda_mb{micro_batch}"
         cfg.update(experiment=experiment, summary_alias=f"summary_{experiment}")
         cfg["model"]["backbone"] = name
-        cfg["training"]["max_micro_batch"] = 32
+        cfg["training"]["max_micro_batch"] = micro_batch
         cfg["evaluation"].update(max_batch_size=64, ner_batch_size=32)
         cfg["debug"].update(ner_batch_size=32)
         cfg["calibration"]["batch_size"] = 64
+        if cuda_fast:
+            cfg["training"].update(cuda_throughput=True, accum_steps_multiplier=1)
+            cfg["evaluation"].update(max_batch_size=micro_batch, ner_batch_size=micro_batch)
+            cfg["debug"]["ner_batch_size"] = micro_batch
+            cfg["calibration"]["batch_size"] = micro_batch
         runs_root = PATHS["results_root"] / "runs"
         legacy_dir = runs_root / stage
         baseline_dir = runs_root / experiment if learned_alpha else legacy_dir

@@ -271,6 +271,10 @@ def main():
     parser.add_argument("--dataset", required=True, choices=["1k", "27k"])
     parser.add_argument("--seeds", nargs="+", type=int, default=None)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--cuda-throughput", action="store_true",
+                        help="exp 5_2: larger batches, BF16 training and fast CUDA data loading")
+    parser.add_argument("--cuda-micro-batch", type=int, default=None,
+                        help="exp 5_2: per-GPU training batch for --cuda-throughput (default: 512)")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--skip-existing", action="store_true",
                         help="skip (experiment, condition, seed) runs whose metrics JSON already exists")
@@ -281,6 +285,10 @@ def main():
     parser.add_argument("--ner-lambda", type=float, default=None,
                         help="exp 3: override the high_only/low_only/dual_split lambda")
     args = parser.parse_args()
+    if args.cuda_throughput and args.exp != "5_2":
+        parser.error("--cuda-throughput is available for --exp 5_2")
+    if args.cuda_micro_batch is not None and not args.cuda_throughput:
+        parser.error("--cuda-micro-batch requires --cuda-throughput")
     if args.exp in ("5", "5_2"):
         from src.experiments.baseline_transfer import run_transfer
         if args.exp == "5" and "onetrans" in (args.models or ()):

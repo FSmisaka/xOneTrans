@@ -21,7 +21,8 @@ from config.paths import CONFIG as PATHS
 from config.dataset import CONFIG as DATA_CFG
 from config.onetrans import CONFIG as MODEL_CFG
 from config.sequence_probe import CONFIG as PROBE_CFG
-from src.data.dataset import KuaiRandData, KuaiRandSequenceDataset, QualityTransform, collate_batch, VARIABLE_FIELDS
+from src.data.dataset import (KuaiRandData, KuaiRandSequenceDataset, QualityTransform,
+                              collate_batch, make_sequence_loader, VARIABLE_FIELDS)
 from src.models.onetrans_diagnostic import OneTransDiagnostic
 from src.experiments import gate_analysis
 from src.experiments.diagnostics import (collect_states, compute_layer_ner, evaluate,
@@ -75,12 +76,12 @@ class MaskedOneTrans(nn.Module):
 
 
 def train_model(model, datasets, seed, experiment, logger, device, ddp=False, epochs=None,
-                accum_steps: int = 1, eval_batch_size: int = None):
+                accum_steps: int = 1, eval_batch_size: int = None, cuda_fast: bool = False):
     cfg = MODEL_CFG
     n_epochs = epochs or cfg["epochs"]
     world_size = torch.distributed.get_world_size() if ddp else 1
     micro_batch = max(1, cfg["batch_size"] // (accum_steps * world_size))
-    if logger is not None and (accum_steps > 1 or world_size > 1):
+    if logger is not None and (accum_steps > 1 or world_size > 1 or cuda_fast):
         logger.info(f"effective batch={cfg['batch_size']}: micro_batch={micro_batch} x "
                     f"{accum_steps} accumulation x {world_size} ranks")
     train_sampler = None
@@ -88,15 +89,16 @@ def train_model(model, datasets, seed, experiment, logger, device, ddp=False, ep
     if ddp:
         train_sampler = torch.utils.data.DistributedSampler(datasets["train"], shuffle=True, seed=seed)
         shuffle = False
-    train_loader = DataLoader(datasets["train"], batch_size=micro_batch, shuffle=shuffle,
-                              sampler=train_sampler, collate_fn=collate_batch,
-                              num_workers=cfg["num_workers"], drop_last=False)
-    valid_loader = DataLoader(datasets["valid"], batch_size=eval_batch_size or cfg["eval_batch_size"],
-                              shuffle=False, collate_fn=collate_batch, num_workers=cfg["num_workers"])
+    train_loader = make_sequence_loader(
+        datasets["train"], batch_size=micro_batch, shuffle=shuffle, sampler=train_sampler,
+        cuda_fast=cuda_fast, num_workers=cfg["num_workers"])
+    valid_loader = make_sequence_loader(
+        datasets["valid"], batch_size=eval_batch_size or cfg["eval_batch_size"],
+        cuda_fast=cuda_fast, num_workers=cfg["num_workers"])
     optimizer = torch.optim.Adam((model.module if ddp else model).param_groups(
         cfg["dense_learning_rate"], cfg["sparse_learning_rate"]),
-        weight_decay=cfg["weight_decay"])
-    amp_dtype = {"none": None, "bf16": torch.bfloat16}.get(cfg["amp_dtype"])
+        weight_decay=cfg["weight_decay"], **({"fused": True} if cuda_fast else {}))
+    amp_dtype = torch.bfloat16 if cuda_fast or cfg["amp_dtype"] == "bf16" else None
     best_auc, best_state, best_epoch = -1.0, None, -1
     patience_left = cfg["early_stop_patience"]
     train_time, epochs_run, last_loss = 0.0, 0, float("nan")
@@ -108,7 +110,7 @@ def train_model(model, datasets, seed, experiment, logger, device, ddp=False, ep
         t0 = time.time()
         optimizer.zero_grad(set_to_none=True)
         for step, batch in enumerate(train_loader):
-            batch = {k: v.to(device) for k, v in batch.items()}
+            batch = {k: v.to(device, non_blocking=cuda_fast) for k, v in batch.items()}
             is_boundary = (step + 1) % accum_steps == 0
             sync_ctx = (contextlib.nullcontext() if (is_boundary or not ddp) else model.no_sync())
             with sync_ctx:
@@ -119,14 +121,22 @@ def train_model(model, datasets, seed, experiment, logger, device, ddp=False, ep
                 else:
                     out = model(batch)
                     loss = F.binary_cross_entropy_with_logits(out["logit"], batch["label"])
-                (loss / accum_steps).backward()
+                if cuda_fast:
+                    (loss * (len(batch["label"]) / (micro_batch * accum_steps))).backward()
+                else:
+                    (loss / accum_steps).backward()
             if is_boundary:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-            last_loss = loss.item()
+            if not cuda_fast:
+                last_loss = loss.item()
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
-        train_time += time.time() - t0
+        if cuda_fast:
+            torch.cuda.synchronize(device)
+            last_loss = loss.item()
+        epoch_seconds = time.time() - t0
+        train_time += epoch_seconds
         epochs_run = epoch + 1
 
         auc = None
@@ -134,6 +144,8 @@ def train_model(model, datasets, seed, experiment, logger, device, ddp=False, ep
             res = evaluate(model, valid_loader, device)
             auc = auc_score(res["y_true"], res["y_pred"])
             logger.info(f"epoch {epoch + 1}: valid_auc={auc:.6f} train_loss={last_loss:.6f}")
+            if cuda_fast:
+                logger.info(f"train throughput={len(datasets['train']) / epoch_seconds:.0f} samples/s")
         stop = torch.zeros(1, device=device)
         if auc is not None:
             if auc > best_auc:

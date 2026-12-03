@@ -21,7 +21,6 @@ from typing import Dict, List, Optional
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -30,7 +29,7 @@ from config.exp_4_continuous_spectral import CONFIG as EXP_4
 from config.onetrans import CONFIG as MODEL_CFG
 from config.paths import CONFIG as PATHS
 from config.sequence_probe import CONFIG as PROBE_CFG
-from src.data.dataset import KuaiRandSequenceDataset, collate_batch
+from src.data.dataset import KuaiRandSequenceDataset, make_sequence_loader
 from src.experiments import figures
 from src.experiments.diagnostics import (normalized_effective_rank,
                                          select_diagnostic_indices,
@@ -188,7 +187,7 @@ def evaluate_model(model, loader, device, compute_nodes: bool = True,
     t0 = time.time()
     n_samples = 0
     for batch in loader:
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = {k: v.to(device, non_blocking=loader.pin_memory) for k, v in batch.items()}
         n_batch = int(batch["label"].numel())
         if log_alpha_override is None:
             out = core(batch)
@@ -234,16 +233,16 @@ def collect_calibration_tokens(base, dataset: KuaiRandSequenceDataset, device,
                                max_tokens: int, seed: int, batch_size: int) -> Dict:
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(dataset))
-    loader = DataLoader(Subset(dataset, perm.tolist()), batch_size=batch_size,
-                        shuffle=False, collate_fn=collate_batch,
-                        num_workers=MODEL_CFG["num_workers"])
+    loader = make_sequence_loader(dataset, indices=perm.tolist(), batch_size=batch_size,
+                                  cuda_fast=EXP_4["training"].get("cuda_throughput", False),
+                                  num_workers=MODEL_CFG["num_workers"])
     base.eval()
     chunks, used_indices = [], []
     total = 0
     offset = 0
     for batch in loader:
         bs = int(batch["label"].shape[0])
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = {k: v.to(device, non_blocking=loader.pin_memory) for k, v in batch.items()}
         s_pre, _, mask = base.encode_prefix(batch)
         valid = s_pre[mask.bool()].float().cpu()
         if valid.shape[0] > 0 and total < max_tokens:
@@ -376,8 +375,8 @@ def collect_ner_tokens(model, dataset, diag, batch_size: int, device) -> Dict:
     idx, rank_arr, pos_arr = diag
     core = model.module if hasattr(model, "module") else model
     core.eval()
-    loader = DataLoader(Subset(dataset, idx.tolist()), batch_size=batch_size,
-                        shuffle=False, collate_fn=collate_batch)
+    loader = make_sequence_loader(dataset, indices=idx.tolist(), batch_size=batch_size,
+                                  cuda_fast=EXP_4["training"].get("cuda_throughput", False))
     chunks_pre = []
     chunks_alpha = None
     chunks_final = None
@@ -386,7 +385,7 @@ def collect_ner_tokens(model, dataset, diag, batch_size: int, device) -> Dict:
     alpha_nodes = None
     consumed = 0
     for batch in loader:
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = {k: v.to(device, non_blocking=loader.pin_memory) for k, v in batch.items()}
         out = core(batch, return_states=True)
         b = out["s_pre"].shape[0]
         if alpha_nodes is None:
@@ -590,6 +589,7 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
                      signature: str, run_dir: Path, device, ddp: bool,
                      logger, debug: bool, max_len: int) -> Dict:
     world_size = torch.distributed.get_world_size() if ddp else 1
+    cuda_fast = EXP_4["training"].get("cuda_throughput", False)
     accum_multiplier = int(EXP_4["training"]["accum_steps_multiplier"])
     accum_steps = max(1, accum_steps_for(MODEL_CFG["max_history_len"],
                                          MODEL_CFG["batch_size"], device)
@@ -607,20 +607,23 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
     if train_sampler is None:
         shuffle_generator = torch.Generator()
         shuffle_generator.manual_seed(seed)
-    train_loader = DataLoader(datasets["train"], batch_size=micro_batch,
-                              shuffle=train_sampler is None, sampler=train_sampler,
-                              generator=shuffle_generator, collate_fn=collate_batch,
-                              num_workers=MODEL_CFG["num_workers"], drop_last=False)
-    valid_loader = DataLoader(datasets["valid"], batch_size=eval_bs, shuffle=False,
-                              collate_fn=collate_batch, num_workers=MODEL_CFG["num_workers"])
-    test_loader = DataLoader(datasets["test"], batch_size=eval_bs, shuffle=False,
-                             collate_fn=collate_batch, num_workers=MODEL_CFG["num_workers"])
+    train_loader = make_sequence_loader(
+        datasets["train"], batch_size=micro_batch, shuffle=train_sampler is None,
+        sampler=train_sampler, generator=shuffle_generator, cuda_fast=cuda_fast,
+        num_workers=MODEL_CFG["num_workers"])
+    valid_loader = make_sequence_loader(datasets["valid"], batch_size=eval_bs,
+                                        cuda_fast=cuda_fast, num_workers=MODEL_CFG["num_workers"])
+    test_loader = make_sequence_loader(datasets["test"], batch_size=eval_bs,
+                                       cuda_fast=cuda_fast, num_workers=MODEL_CFG["num_workers"])
     optimizer = torch.optim.Adam(
         (model.module if ddp else model).param_groups(
             MODEL_CFG["dense_learning_rate"], MODEL_CFG["sparse_learning_rate"]),
-        weight_decay=MODEL_CFG["weight_decay"])
+        weight_decay=MODEL_CFG["weight_decay"], **({"fused": True} if cuda_fast else {}))
     params = [p for p in (model.module if ddp else model).parameters() if p.requires_grad]
-    amp_dtype = {"none": None, "bf16": torch.bfloat16}.get(MODEL_CFG["amp_dtype"])
+    amp_dtype = torch.bfloat16 if cuda_fast or MODEL_CFG["amp_dtype"] == "bf16" else None
+    if cuda_fast and logger is not None:
+        logger.info(f"CUDA BF16 training with micro_batch={micro_batch}, "
+                    f"accum_steps={accum_steps}, eval_batch={eval_bs}")
     n_epochs = EXP_4["debug"]["epochs"] if debug else MODEL_CFG["epochs"]
     aux_weight = float(spec.get("node_aux_loss_weight",
                                 EXP_4["training"]["node_aux_loss_weight"]
@@ -635,6 +638,7 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
     epochs_run = 0
     train_start = time.time()
     for epoch in range(n_epochs):
+        epoch_start = time.time()
         model.train()
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
@@ -642,8 +646,9 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
         sums = defaultdict(float)
         n_micro = 0
         grad_norms = []
+        pending_metrics = []
         for step, batch in enumerate(train_loader):
-            batch = {k: v.to(device) for k, v in batch.items()}
+            batch = {k: v.to(device, non_blocking=cuda_fast) for k, v in batch.items()}
             is_update = ((step + 1) % accum_steps == 0) or (step + 1 == len(train_loader))
             sync_ctx = (model.no_sync() if (ddp and not is_update)
                         else contextlib.nullcontext())
@@ -671,30 +676,60 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
                     loss_mix = F.binary_cross_entropy_with_logits(out["logit"].float(), label)
                     loss_nodes = torch.zeros((), device=device)
                     loss = loss_mix
-                (loss / accum_steps).backward()
+                if cuda_fast:
+                    (loss * (len(label) / (micro_batch * accum_steps))).backward()
+                else:
+                    (loss / accum_steps).backward()
             if is_update:
-                grad_norm = _grad_norm(params)
+                if cuda_fast:
+                    squares = [p.grad.detach().float().norm().square()
+                               for p in params if p.grad is not None]
+                    grad_norm = torch.stack(squares).sum().sqrt() if squares else loss_nodes.new_zeros(())
+                else:
+                    grad_norm = _grad_norm(params)
+                    grad_norms.append(grad_norm)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-                grad_norms.append(grad_norm)
                 global_step += 1
             else:
                 grad_norm = ""
             row = {
                 "epoch": epoch + 1, "step": global_step, "micro_step": micro_step,
                 "seed": seed, "condition": condition,
-                "loss_mix": float(loss_mix.detach()),
-                "loss_nodes": float(loss_nodes.detach()) if kind == "expert_mix" else "",
-                "loss_total": float(loss.detach()), "node_aux_loss_weight": aux_weight,
-                "grad_norm_total": grad_norm,
+                "node_aux_loss_weight": aux_weight,
             }
-            for key in ("loss_mix", "loss_nodes", "loss_total"):
-                if row[key] != "":
-                    sums[key] += row[key]
-            if step_logger is not None:
-                step_logger.write(row)
+            if cuda_fast:
+                metrics = torch.stack((loss_mix.detach(), loss.detach(),
+                                       grad_norm if is_update else loss_nodes))
+                pending_metrics.append((row, is_update, metrics))
+            else:
+                row.update(loss_mix=float(loss_mix.detach()), loss_total=float(loss.detach()),
+                           loss_nodes=float(loss_nodes.detach()) if kind == "expert_mix" else "",
+                           grad_norm_total=grad_norm)
+                for key in ("loss_mix", "loss_nodes", "loss_total"):
+                    if row[key] != "":
+                        sums[key] += row[key]
+                if step_logger is not None:
+                    step_logger.write(row)
             n_micro += 1
             micro_step += 1
+        if cuda_fast:
+            # Export once per epoch so loss/gradient logging never stalls each CUDA batch.
+            metrics = torch.stack([entry[2] for entry in pending_metrics]).cpu().tolist()
+            for (row, is_update, _), (mix, total, norm) in zip(pending_metrics, metrics):
+                sums["loss_mix"] += mix
+                sums["loss_total"] += total
+                if is_update:
+                    grad_norms.append(norm)
+                if step_logger is not None:
+                    step_logger.write({**row, "loss_mix": mix, "loss_total": total,
+                                       "loss_nodes": "", "grad_norm_total": norm if is_update else ""})
+            last_loss = metrics[-1][1]
+            if logger is not None:
+                elapsed = time.time() - epoch_start
+                logger.info(f"train throughput={len(datasets['train']) / elapsed:.0f} samples/s")
+        else:
+            last_loss = float(loss.detach()) if epoch_logger is not None else None
         epochs_run = epoch + 1
         mean_losses = {k: v / n_micro for k, v in sums.items()}
         if dist_rank() == 0:
@@ -717,7 +752,7 @@ def _train_condition(model, datasets, seed: int, condition: str, spec: Dict,
             epoch_logger.write(epoch_row)
             epoch_logger.flush()
             logger.info(f"epoch {epoch + 1}: valid_auc={primary['auc']:.6f} "
-                        f"loss={float(loss.detach()):.6f}")
+                        f"loss={last_loss:.6f}")
             auc_primary = primary["auc"]
         else:
             auc_primary = None

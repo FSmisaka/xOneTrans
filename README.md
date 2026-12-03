@@ -139,3 +139,12 @@ bash scripts/52_run_exp_5_2.sh --device mps --models mixformer --seeds 2026 --de
 两个可学习条件都从 α=1 初始化。默认 α 的范围约为 0.125 到 8，参数在对数尺度上对称。使用 `--conditions` 可选择上述条件。入口按单进程单设备运行，`--models` 可用来把不同模型分配给不同设备。
 
 每个模型的 `results/metrics/exp_5_2_1k_<model>/paired_deltas.csv` 记录同种子配对的 AUC 和 logloss 差值。表中还比较由上下文预测的 α、全局学习的 α，以及打乱样本间 α 后的预测。打乱时保留同一切分内的 α 分布，差值按原预测减打乱后的预测计算。每个可学习条件的 `alpha_stats.json` 记录验证集和测试集上的 α 分布。`--debug` 使用独立目录。
+
+### RTX 3090 高吞吐运行
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/52_run_exp_5_2.sh --device cuda \
+  --models onetrans --cuda-throughput --skip-existing
+```
+
+`--cuda-throughput` 从 micro-batch 512 和 4 次梯度累积起步，有效 batch 为 2048。此模式在 baseline 预训练和谱变换微调阶段都启用 BF16、fused Adam 和批量数据组装，评估沿用 FP32。可以用 `--cuda-micro-batch 256` 或 `--cuda-micro-batch 1024` 调整显存与吞吐，训练日志每轮提供 `train throughput`。服务器缺少可匹配的 baseline checkpoint 时，脚本会从头训练。此模式的结果和 checkpoint 目录带有 `_cuda_mb512` 等后缀，续跑时沿用同一 micro-batch 即可复用已完成的记录。

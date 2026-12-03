@@ -7,7 +7,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -172,6 +172,28 @@ class KuaiRandSequenceDataset(Dataset):
                        for f, v in self._field_values(i).items()})
         return sample
 
+    def collate_indices(self, indices):
+        """Assemble an unmodified sequence batch directly from the column arrays."""
+        rows = np.asarray(indices, dtype=np.int64)
+        lengths = np.minimum(self.position[rows], self.max_len)
+        positions = np.arange(int(lengths.max()))
+        mask = positions < lengths[:, None]
+        history = self.data.history
+        starts = history.offsets[self.user_index[rows]] + self.position[rows] - lengths
+        # Index only valid tokens so empty histories and padding cannot cross users.
+        token_indices = (starts[:, None] + positions)[mask]
+        items = np.zeros(mask.shape, dtype=np.int64)
+        actions = np.zeros_like(items)
+        items[mask] = history.items[token_indices]
+        actions[mask] = history.actions[token_indices]
+        out = {"hist_item": torch.from_numpy(items), "hist_action": torch.from_numpy(actions),
+               "hist_mask": torch.from_numpy(mask.astype(np.float32)),
+               "item_id": torch.from_numpy(self.item_index[rows]),
+               "label": torch.from_numpy(self.label[rows])}
+        for columns in (self.user_cols, self.ctx_cols, self.item_cols):
+            out.update({field: torch.from_numpy(values[rows]) for field, values in columns.items()})
+        return out
+
 
 def collate_batch(samples):
     out = {}
@@ -187,3 +209,15 @@ def collate_batch(samples):
     lengths = torch.tensor([len(s["hist_item"]) for s in samples], dtype=torch.long)
     out["hist_mask"] = (torch.arange(out["hist_item"].shape[1]).unsqueeze(0) < lengths.unsqueeze(1)).float()
     return out
+
+
+def make_sequence_loader(dataset, *, cuda_fast=False, indices=None, **kwargs):
+    """Vectorize plain KuaiRand rows for the opt-in CUDA training profile."""
+    if cuda_fast and isinstance(dataset, KuaiRandSequenceDataset) and (
+            dataset.transform is None and dataset.shuffle_history_seed is None):
+        return DataLoader(range(len(dataset)) if indices is None else indices,
+                          collate_fn=dataset.collate_indices, pin_memory=True,
+                          persistent_workers=kwargs.get("num_workers", 0) > 0, **kwargs)
+    if indices is not None:
+        dataset = torch.utils.data.Subset(dataset, indices)
+    return DataLoader(dataset, collate_fn=collate_batch, **kwargs)
