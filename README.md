@@ -215,3 +215,16 @@ bash scripts/61_run_exp_6.sh --gpus 0 1 2 3 --cuda-micro-batch 512 --skip-existi
 `--gpus` 启用单卡 CUDA BF16 训练，并将 5 个模型 × 3 个种子拆成 15 个独立任务。每张卡一次跑一个任务，结束后自动领取下一项。每个任务包含该模型和种子下的所有选定条件，共用预训练权重和训练集参考谱。GPU 编号使用 `CUDA_VISIBLE_DEVICES` 的编号，默认按 PCI 总线排序。任务失败会列在最后，可用 `--models`、`--seeds` 和 `--skip-existing` 补跑。
 
 有效 batch 保持 2048，学习率保持 0.001。micro-batch 512、1024、2048 分别对应 4、2、1 次梯度累积。512 有利于复用匹配的 exp_5_2 CUDA mb512 权重。要测更大 batch 的收益，可在固定同一份预训练权重后，用一个较慢的 backbone、一个 seed 和一个条件试 1024 或 2048。比较日志的 `train throughput` 和峰值显存，再用同一批量设置跑齐各对照。不同 micro-batch 会写入不同结果目录，也会影响默认预训练权重的复用。
+
+### 实验 6.1 和 6.2 · 旧 OneTrans 正对照与 EST 强度匹配
+
+```bash
+bash scripts/62_run_exp_6_followups.sh --gpus 0 1 2 3 --cuda-micro-batch 512 --skip-existing
+```
+
+这个命令把两个实验的 6 个「实验 × seed」任务放进同一个四卡队列。每个任务独占一张卡，完成后领取下一项。沿用 CUDA BF16、有效 batch 2048 和种子 2026／2027／2028。也可在脚本后指定 `--exp 6_1` 或 `--exp 6_2` 单独跑，单个实验默认有三个 seed 任务。
+
+- **exp_6_1** 使用 exp3 的旧 OneTrans `single_baseline/seed_{seed}/checkpoint_best_mix.pt`，保持 exp6 CUDA mb512 微调流程，比较恒等、固定 α=0.70710678、从恒等开始学谱增益和从固定 α 热启动四组。旧权重路径迁移后，可单独启动 6.1 并传 `--checkpoint-template '/path/seed_{seed}/checkpoint_best_mix.pt'`。
+- **exp_6_2** 在 EST 上做两档配对。对每档分别运行真实谱基和两种固定随机旋转，各学习两个形状参数。所有变换组的中心化训练参考 RMS 比值固定为 1，变换残差的参考 RMS 比值固定为 5% 或 10%。恒等组提供相同整体 RMS 的零形状基线。验证和测试集额外记录实际 RMS，便于检查匹配是否迁移到评估集。优先复用匹配的 exp6 或 exp_5_2 EST 预训练权重。
+
+查看 `results/metrics/exp_6_1_1k_onetrans_cuda_mb512/paired_deltas.csv` 和 `results/metrics/exp_6_2_1k_est_cuda_mb512/paired_deltas.csv`。6.2 表内还包含每档真实谱基与两种随机旋转的同种子直接比较。

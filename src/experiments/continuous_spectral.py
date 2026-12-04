@@ -484,6 +484,18 @@ def compute_ner_metrics(model, datasets, device, max_len: int, debug: bool) -> D
                        "valid_post": _ner(valid["final_representation"]),
                        "test_pre": _ner(test["representation"]),
                        "test_post": _ner(test["final_representation"])}
+        if core.kind == "matched_gain":
+            mean = core.gain_transform.mean.detach().cpu()
+            empirical = {}
+            for split, tokens in (("valid", valid), ("test", test)):
+                before, after = tokens["s_pre"], tokens["representation"]
+                norm = (before - mean).norm()
+                measured = after is not None and float(norm) > 0
+                empirical[f"{split}_residual_rms_ratio"] = (
+                    float((after - before).norm() / norm) if measured else None)
+                empirical[f"{split}_centered_rms_ratio"] = (
+                    float((after - mean).norm() / norm) if measured else None)
+            result["empirical_transform_stats"] = empirical
     return result
 
 
@@ -1080,7 +1092,8 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
         test_payload["alpha_stats"] = alpha_stats["test"]
         per_seed["alpha_stats"] = alpha_stats
         _write_json(run_dir / "alpha_stats.json", alpha_stats)
-    for key, value in (("transform_stats", core.transform_statistics()),
+    transform_stats = {**core.transform_statistics(), **ner.pop("empirical_transform_stats", {})}
+    for key, value in (("transform_stats", transform_stats),
                        ("source_control", EXP_4.get("source_control"))):
         if value:
             valid_payload[key] = test_payload[key] = per_seed[key] = value
@@ -1330,7 +1343,7 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
                 ("learned_spectral_gain", "learned_random_basis_gain"),
                 ("warm_started_spectral_gain", "fixed_alpha_0.70710678"),
                 ("warm_started_spectral_gain", "learned_spectral_gain")]
-    for comparison, baseline_name in contexts:
+    for comparison, baseline_name in contexts + EXP_4.get("paired_comparisons", []):
         comp_seeds = [int(r["seed"]) for r in runs if r["condition"] == comparison]
         base_fusion_seeds = [int(r["seed"]) for r in runs if r["condition"] == baseline_name]
         seeds = sorted(set(comp_seeds) & set(base_fusion_seeds))

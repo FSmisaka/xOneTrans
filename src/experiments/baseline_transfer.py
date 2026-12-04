@@ -49,7 +49,7 @@ def baseline_cache_signature(name, dataset, seed, debug, cfg):
     })
 
 
-def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
+def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None, *, reuse_paths=()):
     path = spectral._baseline_path(seed)
     metrics_path = path.with_name("metrics.json")
     cfg = spectral.EXP_4
@@ -60,8 +60,9 @@ def prepare_baseline(name, dataset, seed, debug, device, reuse_path=None):
     signature = baseline_cache_signature(name, dataset, seed, debug, cfg)
     if _matches_baseline(path, signature):
         return path
-    if reuse_path is not None and _matches_baseline(reuse_path, signature):
-        return reuse_path
+    for candidate in (*reuse_paths, reuse_path):
+        if candidate is not None and _matches_baseline(candidate, signature):
+            return candidate
     path.parent.mkdir(parents=True, exist_ok=True)
     logger = setup_logger(f"pretrain_{name}_{seed}", path.with_name("train.log"))
     set_seed(seed)

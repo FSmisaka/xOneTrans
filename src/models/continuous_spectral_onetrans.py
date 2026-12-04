@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.models.conditional_spectral_transform import ConditionalSpectralTransform
+from src.models.matched_spectral_gain import MatchedSpectralGain
 from src.models.onetrans_diagnostic import MLPBlock, OneTransDiagnostic
 from src.models.spectral_band_residual import SpectralBandResidual
 from src.models.spectral_gain_curve import SpectralGainCurve
@@ -103,6 +104,11 @@ class ContinuousSpectralOneTrans(nn.Module):
                 self.token_dim, basis_type=condition_cfg["basis"],
                 init_alpha=condition_cfg.get("init_alpha", 1.0),
                 **spectral_cfg["gain_curve"])
+        if self.kind == "matched_gain":
+            self.gain_transform = MatchedSpectralGain(
+                self.token_dim, basis_type=condition_cfg["basis"],
+                residual_ratio=condition_cfg["residual_ratio"],
+                random_seed=condition_cfg.get("random_seed", spectral_cfg["gain_curve"]["random_seed"]))
         context_dim = self.token_dim + self.readout_dim
         if self.kind in LEARNED_ALPHA_MODES:
             self.learned_transform = ConditionalSpectralTransform(
