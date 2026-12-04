@@ -112,7 +112,7 @@ def configure_transfer_batches(cfg, micro_batch, cuda_fast):
         cfg["calibration"]["batch_size"] = micro_batch
 
 
-def run_transfer(args, *, learned_alpha=False):
+def transfer_batch_profile(args):
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         raise ValueError("Run one process per model. Select models with --models.")
     device = resolve_device(args.device)
@@ -126,6 +126,11 @@ def run_transfer(args, *, learned_alpha=False):
         micro_batch = args.cuda_micro_batch if args.cuda_micro_batch is not None else 512
         if micro_batch <= 0 or MODEL["batch_size"] % micro_batch:
             raise ValueError("--cuda-micro-batch must be a positive divisor of the effective batch size")
+    return device, micro_batch, cuda_fast
+
+
+def run_transfer(args, *, learned_alpha=False):
+    device, micro_batch, cuda_fast = transfer_batch_profile(args)
     seeds = args.seeds or MODEL["seeds"]
     base_config = LEARNED_ALPHA if learned_alpha else LOW_ALPHA
     defaults = LEARNED_ALPHA["default_conditions"] if learned_alpha else DEFAULTS

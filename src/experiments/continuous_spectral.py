@@ -78,7 +78,13 @@ def _jsonable(obj):
 
 def _write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_jsonable(payload), indent=2))
+    # Seed workers can publish metrics while another process summarizes them.
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temp_path.write_text(json.dumps(_jsonable(payload), indent=2))
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _write_yaml(path: Path, payload) -> None:
@@ -471,7 +477,8 @@ def compute_ner_metrics(model, datasets, device, max_len: int, debug: bool) -> D
     }
     if valid["representation"] is not None or test["representation"] is not None:
         core = model.module if hasattr(model, "module") else model
-        adapted = core.learned_transform is not None or core.band_transform is not None
+        adapted = (core.learned_transform is not None or core.band_transform is not None
+                   or core.gain_transform is not None)
         key = "adapted_representation" if adapted else "representation_mix"
         result[key] = {"valid_pre": _ner(valid["representation"]),
                        "valid_post": _ner(valid["final_representation"]),
@@ -936,6 +943,11 @@ def run_condition_4(condition: str, spec: Dict, dataset_key: str, seed: int,
     model = model.to(device)
     if logger:
         logger.info(f"baseline checkpoint loaded: {baseline_path}")
+    if reference_basis is None and EXP_4.get("share_reference_basis"):
+        reference_dir = run_dir.parents[1] / "reference" / run_dir.name
+        reference_signature = _run_signature(seed, "reference", {}, dataset_key, baseline_path, debug)
+        reference_basis = _ensure_basis(model, datasets, device, reference_dir, reference_signature,
+                                       dataset_key, seed, baseline_path, debug, rank, ddp)
     if reference_basis is None:
         basis_payload = _ensure_basis(model, datasets, device, run_dir, signature,
                                       dataset_key, seed, baseline_path, debug, rank, ddp)
@@ -1313,7 +1325,11 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
                 ("fixed_alpha_0.70710678", "matched_rms_scale"),
                 ("preserved_rms_spectrum", "matched_rms_scale"),
                 ("preserved_rms_spectrum", "fixed_alpha_0.70710678"),
-                ("spectral_band_residual", "random_basis_band_residual")]
+                ("spectral_band_residual", "random_basis_band_residual"),
+                ("learned_spectral_gain", "learned_scale_only"),
+                ("learned_spectral_gain", "learned_random_basis_gain"),
+                ("warm_started_spectral_gain", "fixed_alpha_0.70710678"),
+                ("warm_started_spectral_gain", "learned_spectral_gain")]
     for comparison, baseline_name in contexts:
         comp_seeds = [int(r["seed"]) for r in runs if r["condition"] == comparison]
         base_fusion_seeds = [int(r["seed"]) for r in runs if r["condition"] == baseline_name]

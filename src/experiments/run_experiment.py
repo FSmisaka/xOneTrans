@@ -9,6 +9,7 @@ Usage: python -m src.experiments.run_experiment --exp 1_1 --dataset 1k
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -263,23 +264,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp", required=True,
                         choices=["1_1", "1_2", "1_3", "1_4", "2_1", "2_2", "2_3",
-                                 "3", "4", "4_2", "4_3", "5", "5_2", "5_3", "5_4", "5_5"])
+                                 "3", "4", "4_2", "4_3", "5", "5_2", "5_3", "5_4", "5_5", "6"])
     from src.models.ranking_baselines import MODELS
     parser.add_argument("--models", nargs="+", choices=("onetrans", *MODELS),
-                        help="exp 5 series: backbones to train")
+                        help="exp 5/6: backbones to train")
     parser.add_argument("--grid", choices=["low", "wide"], help="exp 5: alpha interval (default: low)")
     parser.add_argument("--dataset", required=True, choices=["1k", "27k"])
     parser.add_argument("--seeds", nargs="+", type=int, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--cuda-throughput", action="store_true",
-                        help="exp 5_2 to 5_4: larger batches, BF16 training and fast CUDA loading")
+                        help="exp 5_2 to 5_4 and exp 6: use BF16 and fast CUDA loading")
     parser.add_argument("--cuda-micro-batch", type=int, default=None,
                         help="per-GPU training batch for --cuda-throughput (default: 512)")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--skip-existing", action="store_true",
                         help="skip (experiment, condition, seed) runs whose metrics JSON already exists")
     parser.add_argument("--conditions", nargs="+", default=None,
-                        help="exp 3/4/5: subset of configured conditions")
+                        help="exp 3/4/5/6: subset of configured conditions")
     parser.add_argument("--sweep", action="store_true",
                         help="exp 3: run the configured lambda sweep")
     parser.add_argument("--ner-lambda", type=float, default=None,
@@ -288,7 +289,23 @@ def main():
                         help="exp 5_5: run one crossover arm (default: both)")
     parser.add_argument("--old-checkpoint", help="exp 5_5: exp3 checkpoint path, accepts {seed}")
     parser.add_argument("--new-checkpoint", help="exp 5_5: exp5.2 pretrained checkpoint path, accepts {seed}")
+    parser.add_argument("--checkpoint-template",
+                        help="exp 6: optional pretrained checkpoint path with {model} and {seed}")
+    parser.add_argument("--gpus", nargs="+", metavar="ID",
+                        help="exp 6: schedule independent CUDA BF16 jobs on these GPU IDs")
     args = parser.parse_args()
+    if args.gpus:
+        if args.exp != "6" or args.device not in ("auto", "cuda"):
+            parser.error("--gpus requires --exp 6 and an automatic or CUDA device")
+        if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+            parser.error("--gpus starts its own workers; launch it with python or the exp6 script")
+        if (any(not gpu.isdecimal() for gpu in args.gpus)
+                or len({int(gpu) for gpu in args.gpus}) != len(args.gpus)):
+            parser.error("--gpus expects distinct numeric GPU IDs")
+        args.gpus = [str(int(gpu)) for gpu in args.gpus]
+        args.cuda_throughput = True
+    if args.checkpoint_template and args.exp != "6":
+        parser.error("--checkpoint-template requires --exp 6")
     if args.exp == "5_5":
         from src.experiments.spectral_crossover import run_crossover
         if args.grid or args.models not in (None, ["onetrans"]) or args.conditions:
@@ -299,10 +316,19 @@ def main():
         return
     if args.arm or args.old_checkpoint or args.new_checkpoint:
         parser.error("--arm, --old-checkpoint and --new-checkpoint require --exp 5_5")
-    if args.cuda_throughput and args.exp not in ("5_2", "5_3", "5_4"):
-        parser.error("--cuda-throughput is available for --exp 5_2, 5_3 and 5_4")
+    if args.cuda_throughput and args.exp not in ("5_2", "5_3", "5_4", "6"):
+        parser.error("--cuda-throughput is available for --exp 5_2, 5_3, 5_4 and 6")
     if args.cuda_micro_batch is not None and not args.cuda_throughput:
         parser.error("--cuda-micro-batch requires --cuda-throughput")
+    if args.exp == "6":
+        from src.experiments.spectral_gain_experiment import dispatch_gain_experiment, run_gain_experiment
+        if args.grid is not None:
+            parser.error("--grid is available for --exp 5")
+        if args.gpus:
+            dispatch_gain_experiment(args)
+        else:
+            run_gain_experiment(args)
+        return
     if args.exp in ("5_3", "5_4"):
         from src.experiments.spectral_followup import run_followup
         if args.grid is not None:

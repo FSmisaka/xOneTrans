@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.models.conditional_spectral_transform import ConditionalSpectralTransform
 from src.models.onetrans_diagnostic import MLPBlock, OneTransDiagnostic
 from src.models.spectral_band_residual import SpectralBandResidual
+from src.models.spectral_gain_curve import SpectralGainCurve
 from src.models.spectral_transform import apply_spectral_transform, match_spectral_rms
 
 LEARNED_ALPHA_MODES = {
@@ -91,11 +92,17 @@ class ContinuousSpectralOneTrans(nn.Module):
         self.baseline_checkpoint: Optional[str] = None
         self.learned_transform = None
         self.band_transform = None
+        self.gain_transform = None
         self.report_rms = condition_cfg.get("report_rms", False)
         self.fixed_transform_stats = {}
         if self.kind == "band_residual":
             self.band_transform = SpectralBandResidual(
                 self.token_dim, condition_cfg["basis"], **spectral_cfg["band_residual"])
+        if self.kind == "gain_curve":
+            self.gain_transform = SpectralGainCurve(
+                self.token_dim, basis_type=condition_cfg["basis"],
+                init_alpha=condition_cfg.get("init_alpha", 1.0),
+                **spectral_cfg["gain_curve"])
         context_dim = self.token_dim + self.readout_dim
         if self.kind in LEARNED_ALPHA_MODES:
             self.learned_transform = ConditionalSpectralTransform(
@@ -150,6 +157,10 @@ class ContinuousSpectralOneTrans(nn.Module):
             return
         if self.learned_transform is not None:
             self.learned_transform.set_basis(basis)
+            self.basis_metadata = dict(basis.get("metadata", {}))
+            return
+        if self.gain_transform is not None:
+            self.gain_transform.set_basis(basis)
             self.basis_metadata = dict(basis.get("metadata", {}))
             return
         self.mu_ref = basis["mu_ref"].float().to(self.mu_ref.device)
@@ -208,6 +219,8 @@ class ContinuousSpectralOneTrans(nn.Module):
     def transform_statistics(self) -> Dict:
         if self.band_transform is not None:
             return self.band_transform.statistics()
+        if self.gain_transform is not None:
+            return self.gain_transform.statistics()
         return self.fixed_transform_stats
 
     def freeze_prefix(self) -> None:
@@ -300,8 +313,9 @@ class ContinuousSpectralOneTrans(nn.Module):
         if log_alpha_override is not None:
             raise ValueError("log_alpha_override requires a learned-alpha condition")
 
-        if self.band_transform is not None:
-            s_adapted = self.band_transform(s_pre, mask)
+        adapter = self.gain_transform if self.gain_transform is not None else self.band_transform
+        if adapter is not None:
+            s_adapted = adapter(s_pre, mask)
             final = self._final(s_adapted, ns_pre, mask)
             out = {"logit": final["logit"], "pred": final["pred"],
                    "alpha_nodes": self.active_alphas, "hist_mask": mask,

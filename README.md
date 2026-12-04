@@ -183,3 +183,35 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/55_run_exp_5_5.sh --device cuda --skip-exist
 `--arm old_on_5_3` 读取 exp3 的 `single_baseline/seed_{seed}/checkpoint_best_mix.pt`，使用 exp_5_3 的单卡 CUDA BF16、micro-batch 上限 512 配置。`--arm new_on_4_2` 读取 exp_5_2 CUDA mb512 的 OneTrans 预训练权重，优先按原 identity 运行的 config.yaml 定位，使用 exp_4_2 的梯度累积、校准和评估配置。可单独用 torchrun 启动后一组以匹配原 exp_4_2 的卡数。默认依次运行两组，第二组沿用同一张卡。迁移权重后可传 `--old-checkpoint '/path/seed_{seed}/checkpoint_best_mix.pt'` 和 `--new-checkpoint '/path/seed_{seed}/checkpoint.pt'`。两组的输入均为谱干预前的权重。`--debug` 使用同一批权重，在小数据子集上微调并写入独立目录。
 
 每个种子重新训练 α=1 和 α=0.70710678 两个条件，共享从本组 checkpoint 的训练集前缀拟合的谱基。两组各自输出 `results/metrics/exp_5_5_1k_<arm>*/paired_deltas.csv` 与 `summary.json`。查看 `primary.auc` 和 `primary.logloss` 的 valid/test 同种子差值，正值表示固定 α 的指标高于 identity。新权重搭配旧流程的目录名还记录设备类型和进程数。
+
+## 实验 6 · 五种排序模型共用的可学习谱增益
+
+OneTrans、MixFormer、TokenFormer、EST、HyFormer 都在最后一个 block 前对历史 token 使用同一个增益模块。每个模型和种子各自用训练集的有效历史 token 拟合谱基。训练时冻结前缀，用 CTR 损失训练末层、预测头和增益模块。谱增益由一个幂律和两个平滑修正项控制，另有一个独立参数控制中心化表征的 RMS。
+
+| 条件 | 干预 |
+| --- | --- |
+| `baseline_frozen_prefix` | α=1 恒等变换 |
+| `fixed_alpha_0.70710678` | exp_4_2 的固定谱变换 |
+| `learned_spectral_gain` | 从恒等变换开始学习谱增益和整体 RMS |
+| `warm_started_spectral_gain` | 从固定 α=0.70710678 开始学习同一族谱增益 |
+| `learned_random_basis_gain` | 从恒等变换开始，在同一有效子空间的随机正交基上学习同样数量的参数 |
+| `learned_scale_only` | 从恒等变换开始，只学习中心化表征的统一缩放 |
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/61_run_exp_6.sh --device cuda --cuda-throughput --seeds 2026 --skip-existing
+CUDA_VISIBLE_DEVICES=0 bash scripts/61_run_exp_6.sh --device cuda --cuda-throughput --skip-existing
+```
+
+默认依次覆盖五种模型和三个种子。单进程使用一张卡，可用 `--models onetrans mixformer` 将模型分配到不同进程。匹配当前数据和训练配置时复用 exp_5_2 的预训练权重，缺少匹配文件时训练一套。也可通过 `--checkpoint-template 'results/runs/exp_3_dual_branch_ner/single_baseline/seed_{seed}/checkpoint_best_mix.pt' --models onetrans` 使用旧 OneTrans 权重。通用路径模板可以使用 `{model}` 和 `{seed}`。用 `--conditions` 选子集，或用 `--debug` 跑小规模检查。
+
+每个模型输出 `results/metrics/exp_6_1k_<model>*/summary.json` 和 `paired_deltas.csv`。先逐模型看可学习谱增益相对恒等变换的配对 ΔAUC 和 Δlogloss。随机基和纯缩放对照用来判断收益是否来自谱方向的选择。汇总还记录实测 NER、校准 RMS 比值和学到的增益曲线系数。
+
+### 四张 RTX 3090 并行运行
+
+```bash
+bash scripts/61_run_exp_6.sh --gpus 0 1 2 3 --cuda-micro-batch 512 --skip-existing
+```
+
+`--gpus` 启用单卡 CUDA BF16 训练，并将 5 个模型 × 3 个种子拆成 15 个独立任务。每张卡一次跑一个任务，结束后自动领取下一项。每个任务包含该模型和种子下的所有选定条件，共用预训练权重和训练集参考谱。GPU 编号使用 `CUDA_VISIBLE_DEVICES` 的编号，默认按 PCI 总线排序。任务失败会列在最后，可用 `--models`、`--seeds` 和 `--skip-existing` 补跑。
+
+有效 batch 保持 2048，学习率保持 0.001。micro-batch 512、1024、2048 分别对应 4、2、1 次梯度累积。512 有利于复用匹配的 exp_5_2 CUDA mb512 权重。要测更大 batch 的收益，可在固定同一份预训练权重后，用一个较慢的 backbone、一个 seed 和一个条件试 1024 或 2048。比较日志的 `train throughput` 和峰值显存，再用同一批量设置跑齐各对照。不同 micro-batch 会写入不同结果目录，也会影响默认预训练权重的复用。
