@@ -241,3 +241,15 @@ bash scripts/63_run_exp_6_strength.sh --gpus 0 1 2 3 --cuda-micro-batch 512 --sk
 - **exp_6_4** 从精确恒等开始学习有符号强度。零强度处的梯度可以更新强度，训练后也可以回到零。真实谱基和随机基都测试 5%、10% 两档上限，保持整体参考 RMS 比值为 1。正增益约束可能收紧个别校准谱上的有效上限，实际值与学到的强度均写入汇总。模块支持全部五个 backbone，默认先在 EST 和沿用 exp6 权重的新 OneTrans 上验证。可用 `--exp 6_4 --models onetrans --checkpoint-template '/path/seed_{seed}/checkpoint_best_mix.pt'` 单独验证旧 OneTrans。
 
 各组输出 `summary.json` 与 `paired_deltas.csv`。6.4 的 `validation_selection` 对每个 seed 用验证 AUC 在恒等和两档真实谱基间选出 checkpoint，平局选恒等，再报告所选 checkpoint 的测试差值。随机基作为同档配对对照。
+
+### 实验 6.5 · 分离强度学习、方向学习与验证集回退
+
+```bash
+bash scripts/64_run_exp_6_5.sh --gpus 0 1 2 3 --cuda-micro-batch 2048 --skip-existing
+```
+
+默认覆盖 EST 和新 OneTrans 各三个 seed。六个任务共用四卡队列。每个模型和种子的所有条件共用预训练 checkpoint、训练集参考谱和末层训练预算。优先复用匹配的 exp_6_4、exp6 或 exp_5_2 预训练权重，也可用 `--checkpoint-template` 固定来源。
+
+四个真实谱基条件从同一个 **2.5%** 参考残差 RMS 起步，分别固定变换、只学强度、只学方向、联合学习。四组共用相同的 5% 强度上限和方向约束。另有恒等对照、同为 2.5% 的随机基只学方向对照，以及从恒等起步的联合学习组。所有变换保持整体训练参考 RMS 比值为 1。
+
+各模型的结果在 `results/metrics/exp_6_5_1k_<model>_cuda_mb2048/`。在 `paired_deltas.csv` 核对各学习因素相对固定变换的收益和联合学习相对单因素的收益。汇总里的 `validation_selection` 只在恒等和 2.5% 起步的联合学习组间用验证 AUC 选择，平局回退恒等。`test_delta_vs_ungated` 使用同一联合学习 checkpoint 作对照，直接记录加上回退策略后的变化。

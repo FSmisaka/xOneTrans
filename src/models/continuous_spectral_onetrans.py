@@ -110,7 +110,8 @@ class ContinuousSpectralOneTrans(nn.Module):
                 residual_ratio=condition_cfg["residual_ratio"],
                 random_seed=condition_cfg.get("random_seed", spectral_cfg["gain_curve"]["random_seed"]),
                 train_direction=condition_cfg.get("train_direction", True),
-                learn_strength=condition_cfg.get("learn_strength", False))
+                learn_strength=condition_cfg.get("learn_strength", False),
+                initial_strength=condition_cfg.get("initial_strength"))
         context_dim = self.token_dim + self.readout_dim
         if self.kind in LEARNED_ALPHA_MODES:
             self.learned_transform = ConditionalSpectralTransform(

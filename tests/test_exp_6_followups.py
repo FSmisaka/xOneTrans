@@ -11,6 +11,7 @@ import torch
 from config.exp_6_1 import CONFIG as POSITIVE_CONTROL
 from config.exp_6_2 import CONFIG as MATCHED_STRENGTH
 from config.exp_6_4 import CONFIG as ADAPTIVE_STRENGTH
+from config.exp_6_5 import CONFIG as STRENGTH_ABLATION
 from src.experiments.continuous_spectral import _select_by_validation_auc
 from src.experiments import spectral_gain_experiment as runner
 from src.models.matched_spectral_gain import MatchedSpectralGain
@@ -99,6 +100,38 @@ class Exp6FollowupTests(unittest.TestCase):
         self.assertEqual(out["per_seed"]["2026"]["condition"], names[0])
         self.assertEqual(out["per_seed"]["2027"]["condition"], names[1])
         self.assertAlmostEqual(out["test_delta_vs_identity"]["auc"]["mean"], -0.025)
+        gated = _select_by_validation_auc(runs, names[:2], ungated=names[1])
+        self.assertEqual(gated["ungated_condition"], names[1])
+        self.assertAlmostEqual(gated["test_delta_vs_ungated"]["auc"]["mean"], 0.025)
+
+    def test_factorial_conditions_share_the_transform_and_freeze_the_intended_parameters(self):
+        samples = torch.diag(torch.tensor([8.0, 4.0, 2.0, 1.0, 0.125]))
+        basis = fit_spectral_basis(torch.cat((samples, -samples)))
+        names = ("fixed_spectral", "learn_strength_only", "learn_direction_only",
+                 "learn_strength_and_direction")
+        gains = []
+        limits = []
+        for name, train_direction, train_strength in zip(names, (False, False, True, True),
+                                                          (False, True, False, True)):
+            spec = STRENGTH_ABLATION["conditions"][name]
+            module = MatchedSpectralGain(5, spec["basis"], spec["residual_ratio"], 46000,
+                                         initial_strength=spec["initial_strength"],
+                                         train_direction=spec.get("train_direction", True),
+                                         learn_strength=spec.get("learn_strength", False))
+            module.set_basis(basis)
+            self.assertEqual(module.shape_offsets.requires_grad, train_direction)
+            self.assertEqual(module.strength_offset.requires_grad, train_strength)
+            self.assertAlmostEqual(module.statistics()["calibration_residual_rms_ratio"], 0.025, places=6)
+            gains.append(module.gains().detach())
+            limits.append(module.correction_limit.item())
+            if train_direction or train_strength:
+                module.gains()[0].backward()
+                for param in module.parameters():
+                    if param.requires_grad:
+                        self.assertGreater(param.grad.norm().item(), 0.0)
+        for candidate in gains[1:]:
+            torch.testing.assert_close(candidate, gains[0], rtol=0, atol=0)
+        self.assertEqual(len(set(limits)), 1)
 
     def test_two_experiments_fill_four_gpu_slots_and_keep_distinct_seeds(self):
         args = Namespace(models=None, seeds=None, gpus=["0", "1", "2", "3"],

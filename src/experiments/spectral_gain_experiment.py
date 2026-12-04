@@ -14,6 +14,7 @@ from config.exp_6_1 import CONFIG as POSITIVE_CONTROL
 from config.exp_6_2 import CONFIG as MATCHED_STRENGTH
 from config.exp_6_3 import CONFIG as STRENGTH_SWEEP
 from config.exp_6_4 import CONFIG as ADAPTIVE_STRENGTH
+from config.exp_6_5 import CONFIG as STRENGTH_ABLATION
 from config.paths import CONFIG as PATHS
 from src.experiments import continuous_spectral as spectral
 from src.experiments.baseline_transfer import (
@@ -23,7 +24,7 @@ from src.experiments.baseline_transfer import (
 
 
 CONFIGS = {"6": CONFIG, "6_1": POSITIVE_CONTROL, "6_2": MATCHED_STRENGTH,
-           "6_3": STRENGTH_SWEEP, "6_4": ADAPTIVE_STRENGTH}
+           "6_3": STRENGTH_SWEEP, "6_4": ADAPTIVE_STRENGTH, "6_5": STRENGTH_ABLATION}
 
 
 def _selection(args, config):
@@ -82,11 +83,15 @@ def run_gain_experiment(args, exp="6"):
                             run_dir / "baseline" / "seed_{seed}" / "checkpoint.pt")
                         source = runs_root / f"exp_5_2_{args.dataset}_{model}{suffix}"
                         reuse = source / "baseline" / f"seed_{seed}" / "checkpoint.pt"
-                        earlier = []
+                        reuse_experiments = cfg.get("reuse_experiments", ())
                         if exp in ("6_2", "6_3", "6_4"):
-                            exp6_suffix = suffix if cuda_fast else f"{suffix}_{device.type}"
-                            exp6_source = runs_root / f"exp_6_{args.dataset}_{model}{exp6_suffix}"
-                            earlier.append(exp6_source / "baseline" / f"seed_{seed}" / "checkpoint.pt")
+                            reuse_experiments = ("exp_6",)
+                        profile_suffix = suffix if cuda_fast else f"{suffix}_{device.type}"
+                        earlier = [
+                            runs_root / f"{name}_{args.dataset}_{model}{profile_suffix}"
+                            / "baseline" / f"seed_{seed}" / "checkpoint.pt"
+                            for name in reuse_experiments
+                        ]
                         checkpoint = prepare_baseline(model, args.dataset, seed, args.debug, device,
                                                       reuse_path=reuse, reuse_paths=earlier)
                     cfg["baseline_checkpoint"] = str(checkpoint)

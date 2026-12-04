@@ -10,17 +10,23 @@ from src.models.spectral_gain_curve import SpectralGainCurve
 
 class MatchedSpectralGain(SpectralGainCurve):
     def __init__(self, token_dim, basis_type, residual_ratio, random_seed, *,
-                 train_direction=True, learn_strength=False):
+                 train_direction=True, learn_strength=False, initial_strength=None):
         if basis_type not in ("spectral", "random"):
             raise ValueError("matched gain requires a spectral or random basis")
         if not 0 < residual_ratio < 1:
             raise ValueError("residual_ratio must be between zero and one")
+        if initial_strength is not None and not abs(initial_strength) < residual_ratio:
+            raise ValueError("initial_strength must lie strictly inside the residual cap")
         super().__init__(token_dim, basis_type=basis_type, random_seed=random_seed)
         del self.scale_offset
         self.shape_offsets = nn.Parameter(torch.zeros(2), requires_grad=train_direction)
         self.residual_ratio = residual_ratio
-        self.strength_offset = nn.Parameter(torch.zeros(())) if learn_strength else None
-        if learn_strength:
+        self.initial_strength = initial_strength
+        # Fixed-strength ablations use the same signed geometry as their
+        # adaptive counterparts, with the strength parameter frozen.
+        self.strength_offset = None
+        if learn_strength or initial_strength is not None:
+            self.strength_offset = nn.Parameter(torch.zeros(()), requires_grad=learn_strength)
             self.register_buffer("strength_cap", torch.tensor(residual_ratio))
             self.register_buffer("active_energy_root", torch.ones(()))
         self.register_buffer("gain_center", torch.ones(()))
@@ -59,8 +65,13 @@ class MatchedSpectralGain(SpectralGainCurve):
             maximum = float(anchor.abs().max())
             safe_ratio = 0.95 * 2 / (math.hypot(maximum, math.sqrt(2)) + maximum)
             active_ratio = min(active_ratio, safe_ratio)
-            self.strength_cap.fill_(active_ratio * active_energy_root)
+            cap = active_ratio * active_energy_root
+            self.strength_cap.fill_(cap)
             self.active_energy_root.fill_(active_energy_root)
+            if self.initial_strength is not None:
+                if abs(self.initial_strength) >= cap:
+                    raise ValueError("initial_strength exceeds the positive-gain cap for this basis")
+                self.strength_offset.fill_(math.atanh(self.initial_strength / cap))
             anchor = -anchor.abs()
         center = 1 - active_ratio ** 2 / 2
         spread = math.sqrt(1 - center ** 2)
@@ -121,4 +132,6 @@ class MatchedSpectralGain(SpectralGainCurve):
                 effective_residual_rms_cap=float(self.strength_cap),
                 signed_calibration_strength=float(self._signed_strength()),
             )
+            if self.initial_strength is not None:
+                result["initial_signed_calibration_strength"] = self.initial_strength
         return result
