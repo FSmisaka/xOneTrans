@@ -10,6 +10,8 @@ import torch
 
 from config.exp_6_1 import CONFIG as POSITIVE_CONTROL
 from config.exp_6_2 import CONFIG as MATCHED_STRENGTH
+from config.exp_6_4 import CONFIG as ADAPTIVE_STRENGTH
+from src.experiments.continuous_spectral import _select_by_validation_auc
 from src.experiments import spectral_gain_experiment as runner
 from src.models.matched_spectral_gain import MatchedSpectralGain
 from src.models.spectral_transform import fit_spectral_basis
@@ -41,6 +43,62 @@ class Exp6FollowupTests(unittest.TestCase):
                                                  / centered.norm()), 1.0, places=6)
                     self.assertGreater(module.statistics()["min_gain"], 0.0)
                     self.assertEqual(module.gains().detach()[-1].item(), 1.0)
+
+    def test_fixed_sweep_keeps_direction_and_uses_the_learned_control_start(self):
+        samples = torch.diag(torch.tensor([8.0, 4.0, 2.0, 1.0, 0.125]))
+        basis = fit_spectral_basis(torch.cat((samples, -samples)))
+        directions = []
+        for ratio in (0.025, 0.05, 0.10):
+            module = MatchedSpectralGain(5, "spectral", ratio, 46000, train_direction=False)
+            module.set_basis(basis)
+            self.assertFalse(any(p.requires_grad for p in module.parameters()))
+            directions.append((module.gains() - module.gain_center) / module.gain_spread)
+            if ratio == 0.05:
+                learned = MatchedSpectralGain(5, "spectral", ratio, 46000)
+                learned.set_basis(basis)
+                torch.testing.assert_close(learned.gains(), module.gains(), rtol=0, atol=0)
+        for direction in directions[1:]:
+            torch.testing.assert_close(direction, directions[0], atol=4e-6, rtol=1e-6)
+
+    def test_adaptive_gains_move_both_ways_and_can_return_to_exact_identity(self):
+        samples = torch.diag(torch.tensor([8.0, 4.0, 2.0, 1.0, 0.125]))
+        tokens = torch.cat((samples, -samples)).unsqueeze(0)
+        mask = torch.ones(tokens.shape[:2], dtype=torch.bool)
+        basis = fit_spectral_basis(tokens[0])
+        for kind in ("spectral", "random"):
+            module = MatchedSpectralGain(5, kind, 0.10, 46000, learn_strength=True)
+            module.set_basis(basis)
+            initial = module(tokens, mask)
+            self.assertTrue(torch.equal(initial, tokens))
+            initial[0, 0].sum().backward()
+            self.assertTrue(torch.isfinite(module.strength_offset.grad))
+            self.assertNotEqual(module.strength_offset.grad.item(), 0.0)
+            with torch.no_grad():
+                module.shape_offsets.fill_(20)
+                for offset in (20, -20, 0):
+                    module.strength_offset.fill_(offset)
+                    stats = module.statistics()
+                    actual = module(tokens, mask)
+                    self.assertAlmostEqual(float(actual.norm() / tokens.norm()), 1, places=6)
+                    self.assertAlmostEqual(float((actual - tokens).norm() / tokens.norm()),
+                                           abs(stats["signed_calibration_strength"]), places=6)
+                    self.assertGreater(stats["min_gain"], 0)
+                    self.assertLessEqual(abs(stats["signed_calibration_strength"]), 0.100001)
+                self.assertTrue(torch.equal(actual, tokens))
+
+    def test_validation_selection_can_choose_identity_and_ignores_incomplete_seeds(self):
+        names = ADAPTIVE_STRENGTH["validation_selection"]
+        runs = []
+        for seed, valid in ((2026, [0.8, 0.8, 0.7]), (2027, [0.8, 0.89, 0.82]), (2028, [0.8])):
+            for cond, auc, test in zip(names, valid, [0.8, 0.75, 0.90]):
+                runs.append({"seed": seed, "condition": cond, "checkpoint": cond + ".pt",
+                             "valid_primary": {"auc": auc},
+                             "test_primary": {"auc": test, "logloss": 0.5}})
+        out = _select_by_validation_auc(runs, names)
+        self.assertEqual(out["n_pairs"], 2)
+        self.assertEqual(out["per_seed"]["2026"]["condition"], names[0])
+        self.assertEqual(out["per_seed"]["2027"]["condition"], names[1])
+        self.assertAlmostEqual(out["test_delta_vs_identity"]["auc"]["mean"], -0.025)
 
     def test_two_experiments_fill_four_gpu_slots_and_keep_distinct_seeds(self):
         args = Namespace(models=None, seeds=None, gpus=["0", "1", "2", "3"],

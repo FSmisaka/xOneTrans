@@ -12,6 +12,8 @@ from pathlib import Path
 from config.exp_6 import CONFIG
 from config.exp_6_1 import CONFIG as POSITIVE_CONTROL
 from config.exp_6_2 import CONFIG as MATCHED_STRENGTH
+from config.exp_6_3 import CONFIG as STRENGTH_SWEEP
+from config.exp_6_4 import CONFIG as ADAPTIVE_STRENGTH
 from config.paths import CONFIG as PATHS
 from src.experiments import continuous_spectral as spectral
 from src.experiments.baseline_transfer import (
@@ -20,7 +22,8 @@ from src.experiments.baseline_transfer import (
 )
 
 
-CONFIGS = {"6": CONFIG, "6_1": POSITIVE_CONTROL, "6_2": MATCHED_STRENGTH}
+CONFIGS = {"6": CONFIG, "6_1": POSITIVE_CONTROL, "6_2": MATCHED_STRENGTH,
+           "6_3": STRENGTH_SWEEP, "6_4": ADAPTIVE_STRENGTH}
 
 
 def _selection(args, config):
@@ -28,7 +31,7 @@ def _selection(args, config):
         raise ValueError(f"{config['experiment']} uses the historical KuaiRand-1K split")
     seeds = list(dict.fromkeys(args.seeds or config["seeds"]))
     supported = config.get("backbones", LEARNED_ALPHA_MODELS)
-    models = list(dict.fromkeys(args.models or supported))
+    models = list(dict.fromkeys(args.models or config.get("default_backbones", supported)))
     if any(model not in supported for model in models):
         raise ValueError(f"{config['experiment']} supports {', '.join(supported)}")
     template = args.checkpoint_template or config.get("checkpoint_template")
@@ -80,7 +83,7 @@ def run_gain_experiment(args, exp="6"):
                         source = runs_root / f"exp_5_2_{args.dataset}_{model}{suffix}"
                         reuse = source / "baseline" / f"seed_{seed}" / "checkpoint.pt"
                         earlier = []
-                        if exp == "6_2":
+                        if exp in ("6_2", "6_3", "6_4"):
                             exp6_suffix = suffix if cuda_fast else f"{suffix}_{device.type}"
                             exp6_source = runs_root / f"exp_6_{args.dataset}_{model}{exp6_suffix}"
                             earlier.append(exp6_source / "baseline" / f"seed_{seed}" / "checkpoint.pt")

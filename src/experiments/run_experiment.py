@@ -262,12 +262,13 @@ def run_experiment(exp: str, dataset_key: str, seeds, device_arg: str, debug: bo
 
 def main():
     parser = argparse.ArgumentParser()
-    gain_experiments = ("6", "6_1", "6_2")
-    followups = "6_1+6_2"
+    gain_experiments = ("6", "6_1", "6_2", "6_3", "6_4")
+    gain_pools = {"6_1+6_2": ("6_1", "6_2"), "6_3+6_4": ("6_3", "6_4")}
+    gain_choices = (*gain_experiments, *gain_pools)
     parser.add_argument("--exp", required=True,
                         choices=["1_1", "1_2", "1_3", "1_4", "2_1", "2_2", "2_3",
                                  "3", "4", "4_2", "4_3", "5", "5_2", "5_3", "5_4", "5_5",
-                                 *gain_experiments, followups])
+                                 *gain_choices])
     from src.models.ranking_baselines import MODELS
     parser.add_argument("--models", nargs="+", choices=("onetrans", *MODELS),
                         help="exp 5/6: backbones to train")
@@ -298,7 +299,7 @@ def main():
                         help="exp 6 series: schedule independent CUDA BF16 jobs on these GPU IDs")
     args = parser.parse_args()
     if args.gpus:
-        if args.exp not in (*gain_experiments, followups) or args.device not in ("auto", "cuda"):
+        if args.exp not in gain_choices or args.device not in ("auto", "cuda"):
             parser.error("--gpus requires an exp 6 series experiment and an automatic or CUDA device")
         if int(os.environ.get("WORLD_SIZE", "1")) > 1:
             parser.error("--gpus starts its own workers; launch it with python or the exp6 script")
@@ -309,8 +310,8 @@ def main():
         args.cuda_throughput = True
     if args.checkpoint_template and args.exp not in gain_experiments:
         parser.error("--checkpoint-template requires an individual exp 6 series experiment")
-    if args.exp == followups and (not args.gpus or args.models or args.conditions):
-        parser.error("--exp 6_1+6_2 requires --gpus and uses each experiment's models and conditions")
+    if args.exp in gain_pools and (not args.gpus or args.models or args.conditions):
+        parser.error(f"--exp {args.exp} requires --gpus and uses each experiment's models and conditions")
     if args.exp == "5_5":
         from src.experiments.spectral_crossover import run_crossover
         if args.grid or args.models not in (None, ["onetrans"]) or args.conditions:
@@ -321,16 +322,16 @@ def main():
         return
     if args.arm or args.old_checkpoint or args.new_checkpoint:
         parser.error("--arm, --old-checkpoint and --new-checkpoint require --exp 5_5")
-    if args.cuda_throughput and args.exp not in ("5_2", "5_3", "5_4", *gain_experiments, followups):
+    if args.cuda_throughput and args.exp not in ("5_2", "5_3", "5_4", *gain_choices):
         parser.error("--cuda-throughput is available for exp 5_2, 5_3, 5_4 and the exp 6 series")
     if args.cuda_micro_batch is not None and not args.cuda_throughput:
         parser.error("--cuda-micro-batch requires --cuda-throughput")
-    if args.exp in (*gain_experiments, followups):
+    if args.exp in gain_choices:
         from src.experiments.spectral_gain_experiment import dispatch_gain_experiment, run_gain_experiment
         if args.grid is not None:
             parser.error("--grid is available for --exp 5")
         if args.gpus:
-            experiments = ("6_1", "6_2") if args.exp == followups else (args.exp,)
+            experiments = gain_pools.get(args.exp, (args.exp,))
             dispatch_gain_experiment(args, experiments)
         else:
             run_gain_experiment(args, args.exp)

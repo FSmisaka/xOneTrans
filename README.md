@@ -228,3 +228,16 @@ bash scripts/62_run_exp_6_followups.sh --gpus 0 1 2 3 --cuda-micro-batch 512 --s
 - **exp_6_2** 在 EST 上做两档配对。对每档分别运行真实谱基和两种固定随机旋转，各学习两个形状参数。所有变换组的中心化训练参考 RMS 比值固定为 1，变换残差的参考 RMS 比值固定为 5% 或 10%。恒等组提供相同整体 RMS 的零形状基线。验证和测试集额外记录实际 RMS，便于检查匹配是否迁移到评估集。优先复用匹配的 exp6 或 exp_5_2 EST 预训练权重。
 
 查看 `results/metrics/exp_6_1_1k_onetrans_cuda_mb512/paired_deltas.csv` 和 `results/metrics/exp_6_2_1k_est_cuda_mb512/paired_deltas.csv`。6.2 表内还包含每档真实谱基与两种随机旋转的同种子直接比较。
+
+### 实验 6.3 和 6.4 · 固定方向扫描与可学习强度
+
+```bash
+bash scripts/63_run_exp_6_strength.sh --gpus 0 1 2 3 --cuda-micro-batch 512 --skip-existing
+```
+
+默认用 CUDA BF16、有效 batch 2048 和三个种子。6.3 的 EST 与 6.4 的 EST、新 OneTrans 共九个任务，由四张卡动态领取。也可在脚本后指定 `--exp 6_3` 或 `--exp 6_4` 单独运行。
+
+- **exp_6_3** 在 EST 上用 6.2 的初始谱方向，比较 0%、2.5%、5%、10% 的校准残差 RMS。每组重训末层和预测头。另有一组从同一个 5% 变换起步，仅在固定强度下继续学习形状。用它和固定 5% 的配对差值判断学习方向是否带来额外收益。
+- **exp_6_4** 从精确恒等开始学习有符号强度。零强度处的梯度可以更新强度，训练后也可以回到零。真实谱基和随机基都测试 5%、10% 两档上限，保持整体参考 RMS 比值为 1。正增益约束可能收紧个别校准谱上的有效上限，实际值与学到的强度均写入汇总。模块支持全部五个 backbone，默认先在 EST 和沿用 exp6 权重的新 OneTrans 上验证。可用 `--exp 6_4 --models onetrans --checkpoint-template '/path/seed_{seed}/checkpoint_best_mix.pt'` 单独验证旧 OneTrans。
+
+各组输出 `summary.json` 与 `paired_deltas.csv`。6.4 的 `validation_selection` 对每个 seed 用验证 AUC 在恒等和两档真实谱基间选出 checkpoint，平局选恒等，再报告所选 checkpoint 的测试差值。随机基作为同档配对对照。

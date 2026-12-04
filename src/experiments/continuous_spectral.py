@@ -1364,6 +1364,42 @@ def _paired_deltas(runs: List[Dict], conditions: List[str]) -> List[Dict]:
     return comparisons
 
 
+def _select_by_validation_auc(runs, candidates):
+    """Choose per seed from a complete, matched set. Prefer identity on ties."""
+    by_key = {(int(run["seed"]), run["condition"]): run for run in runs}
+    selected = {}
+    for seed in sorted({key[0] for key in by_key}):
+        rows = [by_key.get((seed, condition)) for condition in candidates]
+        if any(row is None for row in rows):
+            continue
+        identity = rows[0]
+        if any(row.get("source_control") != identity.get("source_control")
+               or not np.isfinite(row["valid_primary"]["auc"]) for row in rows):
+            continue
+        winner = max(rows, key=lambda row: row["valid_primary"]["auc"])
+        selected[str(seed)] = {
+            "condition": winner["condition"],
+            "checkpoint": winner["checkpoint"],
+            "signed_calibration_strength": winner.get("transform_stats", {}).get(
+                "signed_calibration_strength", 0.0),
+            "valid_auc": winner["valid_primary"]["auc"],
+            "test_delta_vs_identity": {
+                metric: winner["test_primary"][metric] - identity["test_primary"][metric]
+                for metric in ("auc", "logloss")
+            },
+        }
+    return {
+        "criterion": "validation_auc_identity_on_ties",
+        "candidates": candidates,
+        "n_pairs": len(selected),
+        "per_seed": selected,
+        "test_delta_vs_identity": {
+            metric: _mean_std([row["test_delta_vs_identity"][metric] for row in selected.values()])
+            for metric in ("auc", "logloss")
+        },
+    }
+
+
 def summarize_exp_4() -> Optional[Dict]:
     runs = _load_runs()
     if not runs:
@@ -1390,6 +1426,8 @@ def summarize_exp_4() -> Optional[Dict]:
            "conditions": conditions, "spectral_alpha_nodes": alphas,
            "quadrature_weights": EXP_4["spectral"]["quadrature_weights"],
            "summary": summary, "paired_deltas": paired}
+    if EXP_4.get("validation_selection"):
+        out["validation_selection"] = _select_by_validation_auc(runs, EXP_4["validation_selection"])
     metrics_dir = PATHS["metrics_root"] / EXP_ID
     _write_json(metrics_dir / "summary.json", out)
     summary_alias = EXP_4.get("summary_alias", f"summary_{EXP_ID}")
