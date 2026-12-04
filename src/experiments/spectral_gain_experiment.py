@@ -15,6 +15,7 @@ from config.exp_6_2 import CONFIG as MATCHED_STRENGTH
 from config.exp_6_3 import CONFIG as STRENGTH_SWEEP
 from config.exp_6_4 import CONFIG as ADAPTIVE_STRENGTH
 from config.exp_6_5 import CONFIG as STRENGTH_ABLATION
+from config.exp_6_6 import CONFIG as DIRECTION_ABLATION
 from config.paths import CONFIG as PATHS
 from src.experiments import continuous_spectral as spectral
 from src.experiments.baseline_transfer import (
@@ -24,7 +25,8 @@ from src.experiments.baseline_transfer import (
 
 
 CONFIGS = {"6": CONFIG, "6_1": POSITIVE_CONTROL, "6_2": MATCHED_STRENGTH,
-           "6_3": STRENGTH_SWEEP, "6_4": ADAPTIVE_STRENGTH, "6_5": STRENGTH_ABLATION}
+           "6_3": STRENGTH_SWEEP, "6_4": ADAPTIVE_STRENGTH, "6_5": STRENGTH_ABLATION,
+           "6_6": DIRECTION_ABLATION}
 
 
 def _selection(args, config):

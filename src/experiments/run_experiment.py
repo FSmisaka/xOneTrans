@@ -262,7 +262,7 @@ def run_experiment(exp: str, dataset_key: str, seeds, device_arg: str, debug: bo
 
 def main():
     parser = argparse.ArgumentParser()
-    gain_experiments = ("6", "6_1", "6_2", "6_3", "6_4", "6_5")
+    gain_experiments = ("6", "6_1", "6_2", "6_3", "6_4", "6_5", "6_6")
     gain_pools = {"6_1+6_2": ("6_1", "6_2"), "6_3+6_4": ("6_3", "6_4")}
     gain_choices = (*gain_experiments, *gain_pools)
     parser.add_argument("--exp", required=True,

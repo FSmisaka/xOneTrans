@@ -253,3 +253,18 @@ bash scripts/64_run_exp_6_5.sh --gpus 0 1 2 3 --cuda-micro-batch 2048 --skip-exi
 四个真实谱基条件从同一个 **2.5%** 参考残差 RMS 起步，分别固定变换、只学强度、只学方向、联合学习。四组共用相同的 5% 强度上限和方向约束。另有恒等对照、同为 2.5% 的随机基只学方向对照，以及从恒等起步的联合学习组。所有变换保持整体训练参考 RMS 比值为 1。
 
 各模型的结果在 `results/metrics/exp_6_5_1k_<model>_cuda_mb2048/`。在 `paired_deltas.csv` 核对各学习因素相对固定变换的收益和联合学习相对单因素的收益。汇总里的 `validation_selection` 只在恒等和 2.5% 起步的联合学习组间用验证 AUC 选择，平局回退恒等。`test_delta_vs_ungated` 使用同一联合学习 checkpoint 作对照，直接记录加上回退策略后的变化。
+
+### 实验 6.6 · 五模型同强度方向对照
+
+```bash
+bash scripts/65_run_exp_6_6.sh --gpus 0 1 2 3 --cuda-micro-batch 2048 --skip-existing
+```
+
+默认覆盖 OneTrans、MixFormer、TokenFormer、EST、HyFormer 和种子 2026／2027／2028，共 15 个四卡排队任务。每个模型和种子从同一个预训练 checkpoint 开始，四组都微调末层和预测头。优先复用匹配的 exp_6_5 预训练权重，权重迁移后可用 `--checkpoint-template` 指定来源。
+
+- `baseline_frozen_prefix` 使用恒等变换。
+- `fixed_spectral` 使用固定的初始谱方向。
+- `learn_direction_only` 从同一个真实谱方向起步，只学习方向。
+- `learn_random_direction_only` 在同一显著子空间的随机正交基上学习方向。
+
+后三组沿用 exp_6_5 的增益参数化，在训练参考谱上保持 **2.5%** 残差 RMS 和 **1.0** 整体 RMS 比值。结果写入 `results/metrics/exp_6_6_1k_<model>_cuda_mb2048/`。`paired_deltas.csv` 汇总四组的六种两两比较，`summary.json` 还记录验证集、测试集的实测扰动强度。
